@@ -67,7 +67,11 @@ export function SaveIndicator() {
   }
 
   return (
-    <div className={`save-indicator ${content.className}`}>
+    <div
+      className={`save-indicator ${content.className}`}
+      role={saveState === 'error' ? 'alert' : 'status'}
+      aria-live={saveState === 'error' ? 'assertive' : 'polite'}
+    >
       {content.icon}
       <span className="save-indicator-text">{content.text}</span>
       {saveState === 'error' && (
@@ -75,6 +79,7 @@ export function SaveIndicator() {
           className="save-indicator-dismiss"
           onClick={() => setVisible(false)}
           title="Dismiss"
+          aria-label="Dismiss save error"
         >
           ×
         </button>

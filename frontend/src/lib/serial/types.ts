@@ -1,7 +1,7 @@
 /**
  * Serial connection abstraction types.
  *
- * This module defines the interface that both Web Serial API and Tauri serial plugin
+ * This module defines the interface that both Web Serial API and Tauri native serial
  * implementations must conform to, enabling the same frontend code to work in both
  * browser and desktop environments.
  */
@@ -15,11 +15,11 @@ export interface SupportedDevice {
 
 /** Information about an available serial port */
 export interface SerialPortInfo {
-  path: string;           // Device path (e.g., /dev/tty.usbserial-1234)
+  path: string;           // Device path (e.g., /dev/cu.usbserial-1234)
   description: string;    // Device description
-  hwid?: string;         // Hardware ID string
+  hwid?: string;          // Hardware ID string
   isCompatible: boolean;  // Whether device matches known plotter hardware
-  deviceName?: string;    // Name of detected device (e.g., "CH340", "EiBotBoard")
+  deviceName?: string;    // Name of detected device (e.g., "UUNA TEK iDraw (CH340K / DrawCore)")
 }
 
 /** Connection state */
@@ -58,7 +58,7 @@ export interface SerialError {
 /** Serial connection options */
 export interface SerialConnectionOptions {
   baudRate?: number;       // Default: 115200
-  timeout?: number;        // Default: 1000ms
+  timeout?: number;        // Default: 3000ms
   autoReconnect?: boolean; // Default: false
 }
 
@@ -135,6 +135,16 @@ export interface ISerialConnection {
   waitForStreamComplete?(timeoutMs?: number): Promise<void>;
 
   /**
+   * Cancel and flush all pending streaming waiters/queues (used on cancel or emergency stop).
+   */
+  resetStream?(): void;
+
+  /**
+   * Suspend or resume streaming response timeouts while a plot is paused.
+   */
+  setStreamPaused?(paused: boolean): void;
+
+  /**
    * Get current streaming buffer status.
    * @returns Object with buffer usage info, or undefined if not streaming
    */
@@ -147,17 +157,33 @@ export interface ISerialConnection {
   setEventHandlers(events: SerialConnectionEvents): void;
 }
 
-/** USB Vendor/Product IDs for supported devices */
+/** USB Vendor/Product IDs for supported plotter & GRBL controller hardware */
 export const SUPPORTED_DEVICES: SupportedDevice[] = [
-  { vid: 0x1A86, pid: 0x7523, name: 'CH340' },     // iDraw CH340
-  { vid: 0x1A86, pid: 0x8040, name: 'CH340K' },    // iDraw CH340K
-  { vid: 0x04D8, pid: 0xFD92, name: 'EiBotBoard' }, // AxiDraw
+  // UUNA TEK / WCH CH340 / CH341 / CH9102 USB-serial controllers
+  { vid: 0x1A86, pid: 0x8040, name: 'UUNA TEK iDraw (CH340K / DrawCore)' },
+  { vid: 0x1A86, pid: 0x7523, name: 'WCH CH340' },
+  { vid: 0x1A86, pid: 0x5523, name: 'WCH CH341' },
+  { vid: 0x1A86, pid: 0x55D4, name: 'WCH CH9102' },
+  { vid: 0x1A86, pid: 0x55D3, name: 'WCH CH9102' },
+  // EiBotBoard (AxiDraw / EggBot)
+  { vid: 0x04D8, pid: 0xFD92, name: 'EiBotBoard' },
+  // FTDI USB-serial chips
+  { vid: 0x0403, pid: 0x6001, name: 'FTDI FT232R' },
+  { vid: 0x0403, pid: 0x6010, name: 'FTDI FT2232' },
+  { vid: 0x0403, pid: 0x6015, name: 'FTDI FT231X' },
+  // Silicon Labs CP210x
+  { vid: 0x10C4, pid: 0xEA60, name: 'Silicon Labs CP210x' },
+  // Arduino / STM32 / ESP32 CDC-ACM controllers
+  { vid: 0x2341, pid: 0x0043, name: 'Arduino Uno' },
+  { vid: 0x2341, pid: 0x0001, name: 'Arduino Uno' },
+  { vid: 0x0483, pid: 0x5740, name: 'STM32 CDC-ACM' },
+  { vid: 0x303A, pid: 0x1001, name: 'ESP32 CDC-ACM' },
 ];
 
 /** Default serial connection settings */
 export const DEFAULT_SERIAL_OPTIONS: Required<SerialConnectionOptions> = {
   baudRate: 115200,
-  timeout: 3000, // Increased from 1000ms for CH340 chip stability
+  timeout: 3000, // Generous timeout for CH340 / DrawCore stability
   autoReconnect: false,
 };
 
@@ -184,4 +210,68 @@ export function isSerialError(error: unknown): error is SerialError {
     'code' in error &&
     'message' in error
   );
+}
+
+/**
+ * Format any thrown error (Error, SerialError, GRBLError, string, or unknown object)
+ * into a clean, human-readable message — never returns "[object Object]".
+ */
+export function formatErrorMessage(
+  err: unknown,
+  fallback: string = 'An unexpected error occurred'
+): string {
+  if (err === null || err === undefined) {
+    return fallback;
+  }
+
+  if (typeof err === 'string') {
+    const trimmed = err.trim();
+    return trimmed.length > 0 ? trimmed : fallback;
+  }
+
+  if (err instanceof Error) {
+    const msg = err.message?.trim();
+    return msg && msg !== '[object Object]' ? msg : fallback;
+  }
+
+  if (typeof err === 'object') {
+    const obj = err as Record<string, unknown>;
+    const message = typeof obj.message === 'string' ? obj.message.trim() : '';
+    const detail = typeof obj.detail === 'string' ? obj.detail.trim() : '';
+    const response = typeof obj.response === 'string' ? obj.response.trim() : '';
+    const grblErrorCode =
+      typeof obj.grblErrorCode === 'string' ? obj.grblErrorCode.trim() : '';
+    const alarmCode =
+      typeof obj.alarmCode === 'string' ? obj.alarmCode.trim() : '';
+
+    // SerialError shape: prefer detail if distinct from message, or combine cleanly
+    if (message && detail) {
+      if (detail.toLowerCase().includes(message.toLowerCase())) {
+        return detail;
+      }
+      return `${message}: ${detail}`;
+    }
+
+    // GRBLError shape: include error/alarm code or firmware response when useful
+    if (message) {
+      const qualifiers: string[] = [];
+      if (grblErrorCode) qualifiers.push(`GRBL error:${grblErrorCode}`);
+      if (alarmCode) qualifiers.push(`ALARM:${alarmCode}`);
+      const suffix = qualifiers.length > 0 ? ` (${qualifiers.join(', ')})` : '';
+      if (response && !message.includes(response) && !response.startsWith('{')) {
+        return `${message}${suffix}: ${response}`;
+      }
+      return `${message}${suffix}`;
+    }
+
+    if (detail) {
+      return detail;
+    }
+
+    if (response) {
+      return response;
+    }
+  }
+
+  return fallback;
 }

@@ -124,7 +124,7 @@
   --color-surface: var(--color-bg-tertiary);
   --color-primary-hover-old: var(--color-primary-hover);
   --color-text: var(--color-text-primary);
-  --color-text-secondary: var(--color-text-secondary);
+  --color-text-secondary: #525252;
   --color-border: var(--color-border-primary);
   --color-success-old: var(--color-success);
   --color-warning-old: var(--color-warning);
@@ -300,6 +300,7 @@ button {
   cursor: pointer;
   border: none;
   background: none;
+  color: inherit;
   font-family: inherit;
   font-size: inherit;
 }
@@ -458,6 +459,11 @@ input, select, textarea {
   padding: var(--spacing-2);
   min-width: 32px;
   min-height: 32px;
+  color: var(--color-text);
+}
+
+.btn-icon:hover:not(:disabled) {
+  background: var(--color-interactive-hover);
 }
 
 .btn-sm {
@@ -522,7 +528,7 @@ input, select, textarea {
 }
 
 .form-select {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cpath fill='%23707070' d='M4 6l4 4 4-4' stroke='%23707070' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cpath d='M4 6l4 4 4-4' stroke='%23707070' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 12px center;
   padding-right: 40px;
@@ -1440,7 +1446,7 @@ input[type="radio"] {
 .frame-preview-box {
   width: 120px;
   height: 120px;
-  border: 2px solid var(--color-text);
+  border: 2px solid #1a1a1a;
   border-radius: 4px;
   display: flex;
   align-items: center;
@@ -1450,7 +1456,7 @@ input[type="radio"] {
 
 .frame-preview-icon {
   font-size: 32px;
-  color: var(--color-text);
+  color: #1a1a1a;
 }
 
 /* Theme Toggle */
@@ -2145,7 +2151,8 @@ input[type="radio"] {
   box-shadow: var(--shadow-md);
 }
 
-.gallery-card:hover .gallery-delete-btn {
+.gallery-card:hover .gallery-delete-btn,
+.gallery-card:focus-within .gallery-delete-btn {
   opacity: 1;
   pointer-events: auto;
 }

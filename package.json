@@ -5,17 +5,14 @@
   "scripts": {
     "dev": "cd frontend && npm run tauri:dev",
     "build": "cd frontend && npm run tauri:build",
+    "build:frontend": "cd frontend && npm run build",
+    "test": "cd frontend && npm run test",
+    "typecheck": "cd frontend && npm run typecheck",
     "tauri:dev": "cd frontend && npm run tauri:dev",
-    "tauri:build": "cd frontend && npm run tauri:build",
-    "build:frontend": "cd frontend && npm run build"
-  },
-  "devDependencies": {
-    "@types/qrcode": "^1.5.6"
+    "tauri:build": "cd frontend && npm run tauri:build"
   },
   "dependencies": {
-    "@google/genai": "^1.34.0",
     "@serialport/parser-readline": "^13.0.0",
-    "qrcode": "^1.5.4",
     "serialport": "^13.0.0"
   }
 }

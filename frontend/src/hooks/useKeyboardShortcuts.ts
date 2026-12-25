@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { Canvas, FabricObject, ActiveSelection, Group } from 'fabric';
-import { useHistoryStore } from '../stores/historyStore';
+import { useHistoryStore, isSystemOverlayObject } from '../stores/historyStore';
 import { useCanvasStore } from '../stores/canvasStore';
 
 interface KeyboardShortcutsOptions {
@@ -8,6 +8,7 @@ interface KeyboardShortcutsOptions {
   selectedObject: FabricObject | null;
   onDelete?: () => void;
   onDuplicate?: () => void;
+  onSave?: () => void | Promise<void>;
   zoomControls?: {
     zoomIn: () => void;
     zoomOut: () => void;
@@ -15,40 +16,101 @@ interface KeyboardShortcutsOptions {
   } | null;
 }
 
+/**
+ * Returns the lowest canvas stack index reserved for user objects
+ * (always strictly above canvas-boundary, safety-boundary, and staticGuide).
+ */
+export function getMinUserObjectIndex(canvas: Canvas): number {
+  const objects = canvas.getObjects();
+  let minIndex = 0;
+  for (let i = 0; i < objects.length; i++) {
+    const obj = objects[i];
+    const name = (obj as unknown as { name?: string }).name;
+    if (isSystemOverlayObject(obj) && name !== 'alignmentGuide') {
+      minIndex = i + 1;
+    } else {
+      break;
+    }
+  }
+  return minIndex;
+}
+
+export function sendObjectToBackSafely(canvas: Canvas, obj: FabricObject): void {
+  const minIndex = getMinUserObjectIndex(canvas);
+  canvas.moveObjectTo(obj, minIndex);
+}
+
+export function sendObjectBackwardsSafely(canvas: Canvas, obj: FabricObject): void {
+  const objects = canvas.getObjects();
+  const currentIndex = objects.indexOf(obj);
+  const minIndex = getMinUserObjectIndex(canvas);
+  if (currentIndex > minIndex) {
+    canvas.moveObjectTo(obj, currentIndex - 1);
+  }
+}
+
 export function useKeyboardShortcuts({
   canvas,
   selectedObject,
   onDelete,
   onDuplicate,
+  onSave,
   zoomControls,
 }: KeyboardShortcutsOptions) {
   const { undo, redo, canUndo, canRedo, saveState } = useHistoryStore();
   const { setDirty } = useCanvasStore();
-  const clipboardRef = useRef<FabricObject | null>(null);
   const isDraggingWithAltRef = useRef(false);
+  const nudgeHistoryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (!canvas) return;
 
+    const scheduleNudgeHistory = () => {
+      if (nudgeHistoryTimerRef.current) {
+        clearTimeout(nudgeHistoryTimerRef.current);
+      }
+      nudgeHistoryTimerRef.current = setTimeout(() => {
+        saveState(canvas);
+        nudgeHistoryTimerRef.current = null;
+      }, 350);
+    };
+
     const handleKeyDown = (e: KeyboardEvent) => {
-      const activeElement = document.activeElement as HTMLElement;
-      const isEditingText =
+      const activeElement = document.activeElement as HTMLElement | null;
+      const isDomTextInput =
         activeElement?.tagName === 'INPUT' ||
         activeElement?.tagName === 'TEXTAREA' ||
-        activeElement?.isContentEditable;
+        activeElement?.tagName === 'SELECT' ||
+        Boolean(activeElement?.isContentEditable);
 
-      // Don't handle shortcuts while editing text (except undo/redo/save)
+      const activeCanvasObj = canvas.getActiveObject();
+      const isFabricTextEditing = Boolean(
+        activeCanvasObj && (activeCanvasObj as { isEditing?: boolean }).isEditing
+      );
+
+      const isEditingText = isDomTextInput || isFabricTextEditing;
       const isMetaKey = e.metaKey || e.ctrlKey;
+      const keyLower = e.key.toLowerCase();
 
-      // Always allow undo/redo/save
-      if (isMetaKey && (e.key === 'z' || e.key === 's')) {
-        // Continue to handle these
-      } else if (isEditingText) {
+      // Save (Cmd/Ctrl+S) works even while editing text
+      if (isMetaKey && keyLower === 's') {
+        e.preventDefault();
+        if (onSave) {
+          void onSave();
+        } else {
+          setDirty(true);
+        }
+        return;
+      }
+
+      // While editing text (DOM input or Fabric Textbox/IText), let native text editing handle
+      // Undo/Redo, Copy/Paste, Delete/Backspace, Arrow keys, Select All, etc.
+      if (isEditingText) {
         return;
       }
 
       // Undo (Cmd/Ctrl+Z)
-      if (isMetaKey && e.key === 'z' && !e.shiftKey) {
+      if (isMetaKey && keyLower === 'z' && !e.shiftKey) {
         e.preventDefault();
         if (canUndo()) {
           undo(canvas).catch((error) => {
@@ -58,8 +120,8 @@ export function useKeyboardShortcuts({
         return;
       }
 
-      // Redo (Cmd/Ctrl+Shift+Z)
-      if (isMetaKey && e.key === 'z' && e.shiftKey) {
+      // Redo (Cmd/Ctrl+Shift+Z or Ctrl+Y)
+      if ((isMetaKey && keyLower === 'z' && e.shiftKey) || (isMetaKey && keyLower === 'y')) {
         e.preventDefault();
         if (canRedo()) {
           redo(canvas).catch((error) => {
@@ -69,17 +131,9 @@ export function useKeyboardShortcuts({
         return;
       }
 
-      // Save (Cmd/Ctrl+S)
-      if (isMetaKey && e.key === 's') {
-        e.preventDefault();
-        // Trigger save through canvas dirty state
-        setDirty(true);
-        return;
-      }
-
       // Delete/Backspace
       if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (selectedObject) {
+        if (activeCanvasObj || selectedObject) {
           e.preventDefault();
           if (onDelete) {
             onDelete();
@@ -96,23 +150,25 @@ export function useKeyboardShortcuts({
         return;
       }
 
-      // Copy (Cmd/Ctrl+C)
-      if (isMetaKey && e.key === 'c') {
-        if (selectedObject) {
+      // Copy (Cmd/Ctrl+C) — shared via canvasStore clipboard
+      if (isMetaKey && keyLower === 'c') {
+        const target = activeCanvasObj || selectedObject;
+        if (target) {
           e.preventDefault();
-          selectedObject.clone().then((cloned: FabricObject) => {
-            clipboardRef.current = cloned;
+          target.clone().then((cloned: FabricObject) => {
+            useCanvasStore.getState().setClipboard(cloned);
           });
         }
         return;
       }
 
-      // Cut (Cmd/Ctrl+X)
-      if (isMetaKey && e.key === 'x') {
-        if (selectedObject) {
+      // Cut (Cmd/Ctrl+X) — shared via canvasStore clipboard
+      if (isMetaKey && keyLower === 'x') {
+        const target = activeCanvasObj || selectedObject;
+        if (target) {
           e.preventDefault();
-          selectedObject.clone().then((cloned: FabricObject) => {
-            clipboardRef.current = cloned;
+          target.clone().then((cloned: FabricObject) => {
+            useCanvasStore.getState().setClipboard(cloned);
             const active = canvas.getActiveObjects();
             if (active.length > 0) {
               active.forEach((obj) => canvas.remove(obj));
@@ -125,11 +181,12 @@ export function useKeyboardShortcuts({
         return;
       }
 
-      // Paste (Cmd/Ctrl+V)
-      if (isMetaKey && e.key === 'v') {
-        if (clipboardRef.current) {
+      // Paste (Cmd/Ctrl+V) — shared via canvasStore clipboard
+      if (isMetaKey && keyLower === 'v') {
+        const clipboardObj = useCanvasStore.getState().clipboard;
+        if (clipboardObj) {
           e.preventDefault();
-          clipboardRef.current.clone().then((cloned: FabricObject) => {
+          clipboardObj.clone().then((cloned: FabricObject) => {
             cloned.set({
               left: (cloned.left || 0) + 10,
               top: (cloned.top || 0) + 10,
@@ -138,20 +195,21 @@ export function useKeyboardShortcuts({
             canvas.setActiveObject(cloned);
             canvas.requestRenderAll();
             saveState(canvas);
-            clipboardRef.current = cloned;
+            useCanvasStore.getState().setClipboard(cloned);
           });
         }
         return;
       }
 
       // Duplicate (Cmd/Ctrl+D)
-      if (isMetaKey && e.key === 'd') {
-        if (selectedObject) {
+      if (isMetaKey && keyLower === 'd') {
+        const target = activeCanvasObj || selectedObject;
+        if (target) {
           e.preventDefault();
           if (onDuplicate) {
             onDuplicate();
           } else {
-            selectedObject.clone().then((cloned: FabricObject) => {
+            target.clone().then((cloned: FabricObject) => {
               cloned.set({
                 left: (cloned.left || 0) + 10,
                 top: (cloned.top || 0) + 10,
@@ -167,12 +225,13 @@ export function useKeyboardShortcuts({
       }
 
       // Select All (Cmd/Ctrl+A)
-      if (isMetaKey && e.key === 'a') {
+      if (isMetaKey && keyLower === 'a') {
         e.preventDefault();
-        const objects = canvas.getObjects().filter(
-          (obj) => obj.selectable !== false && (obj as any).name !== 'canvas-boundary'
-        );
+        const objects = canvas
+          .getObjects()
+          .filter((obj) => obj.selectable !== false && !isSystemOverlayObject(obj));
         if (objects.length > 0) {
+          canvas.discardActiveObject();
           const selection = new ActiveSelection(objects, { canvas });
           canvas.setActiveObject(selection);
           canvas.requestRenderAll();
@@ -181,14 +240,14 @@ export function useKeyboardShortcuts({
       }
 
       // Group (Cmd/Ctrl+G)
-      if (isMetaKey && e.key === 'g' && !e.shiftKey) {
+      if (isMetaKey && keyLower === 'g' && !e.shiftKey) {
         e.preventDefault();
-        const activeObj = canvas.getActiveObject();
-        if (activeObj && activeObj.type === 'activeSelection') {
-          const selection = activeObj as ActiveSelection;
-          const objects = selection.getObjects();
-          const group = new Group(objects);
+        if (activeCanvasObj && activeCanvasObj.type === 'activeSelection') {
+          const selection = activeCanvasObj as ActiveSelection;
+          const objects = selection.removeAll();
+          canvas.discardActiveObject();
           canvas.remove(...objects);
+          const group = new Group(objects);
           canvas.add(group);
           canvas.setActiveObject(group);
           canvas.requestRenderAll();
@@ -198,16 +257,14 @@ export function useKeyboardShortcuts({
       }
 
       // Ungroup (Cmd/Ctrl+Shift+G)
-      if (isMetaKey && e.key === 'g' && e.shiftKey) {
+      if (isMetaKey && keyLower === 'g' && e.shiftKey) {
         e.preventDefault();
-        const activeObj = canvas.getActiveObject();
-        if (activeObj && activeObj.type === 'group') {
-          const group = activeObj as Group;
-          const items = group.getObjects();
+        if (activeCanvasObj && activeCanvasObj.type === 'group') {
+          const group = activeCanvasObj as Group;
+          const items = group.removeAll();
+          canvas.discardActiveObject();
           canvas.remove(group);
-          items.forEach((item: FabricObject) => {
-            canvas.add(item);
-          });
+          canvas.add(...items);
           const selection = new ActiveSelection(items, { canvas });
           canvas.setActiveObject(selection);
           canvas.requestRenderAll();
@@ -216,45 +273,53 @@ export function useKeyboardShortcuts({
         return;
       }
 
+      // Bring Forward (Cmd/Ctrl+Shift+]) — check Shift variant before non-Shift
+      if (isMetaKey && e.shiftKey && (e.key === ']' || e.key === '}')) {
+        const target = activeCanvasObj || selectedObject;
+        if (target) {
+          e.preventDefault();
+          canvas.bringObjectForward(target);
+          canvas.requestRenderAll();
+          canvas.fire('object:modified', { target });
+          saveState(canvas);
+        }
+        return;
+      }
+
+      // Send Backward (Cmd/Ctrl+Shift+[) — never push behind boundaries
+      if (isMetaKey && e.shiftKey && (e.key === '[' || e.key === '{')) {
+        const target = activeCanvasObj || selectedObject;
+        if (target) {
+          e.preventDefault();
+          sendObjectBackwardsSafely(canvas, target);
+          canvas.requestRenderAll();
+          canvas.fire('object:modified', { target });
+          saveState(canvas);
+        }
+        return;
+      }
+
       // Bring to Front (Cmd/Ctrl+])
       if (isMetaKey && e.key === ']') {
-        if (selectedObject) {
+        const target = activeCanvasObj || selectedObject;
+        if (target) {
           e.preventDefault();
-          canvas.bringObjectToFront(selectedObject);
+          canvas.bringObjectToFront(target);
           canvas.requestRenderAll();
+          canvas.fire('object:modified', { target });
           saveState(canvas);
         }
         return;
       }
 
-      // Send to Back (Cmd/Ctrl+[)
+      // Send to Back (Cmd/Ctrl+[) — never push behind boundaries
       if (isMetaKey && e.key === '[') {
-        if (selectedObject) {
+        const target = activeCanvasObj || selectedObject;
+        if (target) {
           e.preventDefault();
-          canvas.sendObjectToBack(selectedObject);
+          sendObjectToBackSafely(canvas, target);
           canvas.requestRenderAll();
-          saveState(canvas);
-        }
-        return;
-      }
-
-      // Bring Forward (Cmd/Ctrl+Shift+])
-      if (isMetaKey && e.shiftKey && e.key === ']') {
-        if (selectedObject) {
-          e.preventDefault();
-          canvas.bringObjectForward(selectedObject);
-          canvas.requestRenderAll();
-          saveState(canvas);
-        }
-        return;
-      }
-
-      // Send Backward (Cmd/Ctrl+Shift+[)
-      if (isMetaKey && e.shiftKey && e.key === '[') {
-        if (selectedObject) {
-          e.preventDefault();
-          canvas.sendObjectBackwards(selectedObject);
-          canvas.requestRenderAll();
+          canvas.fire('object:modified', { target });
           saveState(canvas);
         }
         return;
@@ -263,66 +328,61 @@ export function useKeyboardShortcuts({
       // Zoom In (Cmd/Ctrl++)
       if (isMetaKey && (e.key === '+' || e.key === '=')) {
         e.preventDefault();
-        if (zoomControls) {
-          zoomControls.zoomIn();
-        }
+        zoomControls?.zoomIn();
         return;
       }
 
       // Zoom Out (Cmd/Ctrl+-)
       if (isMetaKey && e.key === '-') {
         e.preventDefault();
-        if (zoomControls) {
-          zoomControls.zoomOut();
-        }
+        zoomControls?.zoomOut();
         return;
       }
 
       // Reset Zoom (Cmd/Ctrl+0)
       if (isMetaKey && e.key === '0') {
         e.preventDefault();
-        if (zoomControls) {
-          zoomControls.resetZoom();
-        }
+        zoomControls?.resetZoom();
         return;
       }
 
-      // Arrow keys for moving objects
+      // Arrow keys for nudging objects (debounced history snapshot)
       if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
-        if (selectedObject) {
+        const target = activeCanvasObj || selectedObject;
+        if (target) {
           e.preventDefault();
 
-          // Determine step size: 10px with Shift, 1px otherwise
           const step = e.shiftKey ? 10 : 1;
-
-          const currentLeft = selectedObject.left || 0;
-          const currentTop = selectedObject.top || 0;
+          const currentLeft = target.left || 0;
+          const currentTop = target.top || 0;
 
           switch (e.key) {
             case 'ArrowUp':
-              selectedObject.set('top', currentTop - step);
+              target.set('top', currentTop - step);
               break;
             case 'ArrowDown':
-              selectedObject.set('top', currentTop + step);
+              target.set('top', currentTop + step);
               break;
             case 'ArrowLeft':
-              selectedObject.set('left', currentLeft - step);
+              target.set('left', currentLeft - step);
               break;
             case 'ArrowRight':
-              selectedObject.set('left', currentLeft + step);
+              target.set('left', currentLeft + step);
               break;
           }
 
-          selectedObject.setCoords();
+          target.setCoords();
           canvas.requestRenderAll();
-          saveState(canvas);
+          setDirty(true);
+          scheduleNudgeHistory();
         }
       }
     };
 
     // Handle Alt+Drag for duplication
-    const handleMouseDown = (e: any) => {
-      if (e.e.altKey && canvas.getActiveObject()) {
+    const handleMouseDown = (e: { e: Event }) => {
+      const evt = e.e as MouseEvent;
+      if (evt.altKey && canvas.getActiveObject()) {
         isDraggingWithAltRef.current = true;
       }
     };
@@ -354,12 +414,17 @@ export function useKeyboardShortcuts({
       document.removeEventListener('keydown', handleKeyDown);
       canvas.off('mouse:down', handleMouseDown);
       canvas.off('mouse:up', handleMouseUp);
+      if (nudgeHistoryTimerRef.current) {
+        clearTimeout(nudgeHistoryTimerRef.current);
+        nudgeHistoryTimerRef.current = null;
+      }
     };
   }, [
     canvas,
     selectedObject,
     onDelete,
     onDuplicate,
+    onSave,
     zoomControls,
     undo,
     redo,

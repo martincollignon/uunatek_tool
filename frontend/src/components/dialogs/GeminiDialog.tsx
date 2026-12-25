@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
-import { X, Sparkles, Loader2, Bookmark, Settings } from 'lucide-react';
-import { checkGeminiStatus, setGeminiApiKey } from '../../lib/gemini/geminiClient';
+import { X, Sparkles, Loader2, Bookmark, Settings, Check } from 'lucide-react';
+import { checkGeminiStatus, generateImage, setGeminiApiKey } from '../../lib/gemini/geminiClient';
 import { useImageGalleryStore } from '../../stores/imageGalleryStore';
 
 interface Props {
@@ -32,21 +32,39 @@ export function GeminiDialog({ onClose, onImageGenerated }: Props) {
   const [style, setStyle] = useState('line_art');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [previewImage] = useState<string | null>(null);
+  const [previewImage, setPreviewImage] = useState<string | null>(null);
   const [isConfigured, setIsConfigured] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
+  const [savedToGallery, setSavedToGallery] = useState(false);
   const [showApiKeyInput, setShowApiKeyInput] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState('');
   const { addImage } = useImageGalleryStore();
 
   useEffect(() => {
-    checkGeminiStatus().then((status) => {
-      setIsConfigured(status.configured);
-      if (!status.configured) {
-        setError(status.message);
-      }
-    });
+    let active = true;
+    checkGeminiStatus()
+      .then((status) => {
+        if (!active) return;
+        setIsConfigured(status.configured);
+      })
+      .catch(() => {
+        if (!active) return;
+        setIsConfigured(false);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
+
+  useEffect(() => {
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleEscape);
+    return () => window.removeEventListener('keydown', handleEscape);
+  }, [onClose]);
 
   const handleSaveApiKey = () => {
     if (apiKeyInput.trim()) {
@@ -58,21 +76,28 @@ export function GeminiDialog({ onClose, onImageGenerated }: Props) {
   };
 
   const handleGenerate = async () => {
-    if (!prompt.trim()) return;
+    if (!prompt.trim() || !isConfigured) return;
 
     setIsLoading(true);
-    setError('Image generation with Gemini is coming soon. This requires Imagen API integration which is in development. For now, please use the "Process Image" feature to convert existing images to plotter-friendly line art.');
-    setIsLoading(false);
+    setError(null);
+    setSavedToGallery(false);
 
-    // Image generation will be implemented when Imagen API is available
-    // const result = await generateImage(prompt, style);
-    // setPreviewImage(`data:image/png;base64,${result.image_base64}`);
+    try {
+      const result = await generateImage(prompt.trim(), style);
+      const mimeType = result.mime_type || 'image/png';
+      setPreviewImage(`data:${mimeType};base64,${result.image_base64}`);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Failed to generate image';
+      setError(message);
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   const handleApply = () => {
     if (previewImage) {
-      // Extract base64 from data URL
-      const base64 = previewImage.split(',')[1];
+      const commaIndex = previewImage.indexOf(',');
+      const base64 = commaIndex !== -1 ? previewImage.slice(commaIndex + 1) : previewImage;
       onImageGenerated(base64);
       onClose();
     }
@@ -82,12 +107,13 @@ export function GeminiDialog({ onClose, onImageGenerated }: Props) {
     if (!previewImage) return;
 
     setIsSaving(true);
+    setError(null);
     try {
       await addImage(previewImage, 'gemini', {
         prompt,
         style,
       });
-      console.log('Image saved to gallery successfully');
+      setSavedToGallery(true);
     } catch (err) {
       console.error('Failed to save to gallery:', err);
       setError('Failed to save image to gallery');
@@ -98,13 +124,20 @@ export function GeminiDialog({ onClose, onImageGenerated }: Props) {
 
   return (
     <div className="dialog-overlay" onClick={onClose}>
-      <div className="dialog" style={{ maxWidth: 600 }} onClick={(e) => e.stopPropagation()}>
+      <div
+        className="dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="gemini-dialog-title"
+        style={{ maxWidth: 600 }}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="dialog-header flex justify-between items-center">
-          <h2 className="dialog-title">
+          <h2 id="gemini-dialog-title" className="dialog-title">
             <Sparkles size={20} style={{ marginRight: 8, display: 'inline' }} />
             Generate Image with AI
           </h2>
-          <button className="btn btn-icon" onClick={onClose}>
+          <button className="btn btn-icon" onClick={onClose} aria-label="Close">
             <X size={20} />
           </button>
         </div>
@@ -235,11 +268,11 @@ export function GeminiDialog({ onClose, onImageGenerated }: Props) {
               <button
                 className="btn btn-secondary btn-sm"
                 onClick={handleSaveToGallery}
-                disabled={isSaving}
+                disabled={isSaving || savedToGallery}
                 style={{ marginTop: 8 }}
               >
-                <Bookmark size={14} />
-                {isSaving ? 'Saving...' : 'Save to Gallery'}
+                {savedToGallery ? <Check size={14} /> : <Bookmark size={14} />}
+                {isSaving ? 'Saving...' : savedToGallery ? 'Saved to Gallery' : 'Save to Gallery'}
               </button>
             </div>
           )}

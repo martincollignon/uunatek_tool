@@ -47,7 +47,6 @@ export function makeNonInteractive(obj: FabricObject): void {
 export function enableObjectCaching(obj: FabricObject): void {
   obj.set({
     objectCaching: true,
-    statefullCache: true,
     noScaleCache: false,
   });
 }

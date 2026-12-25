@@ -4,6 +4,7 @@
 
 const OVERPASS_API = 'https://overpass-api.de/api/interpreter';
 const NOMINATIM_API = 'https://nominatim.openstreetmap.org/search';
+const MAX_BBOX_AREA_KM2 = 100;
 
 export interface BoundingBox {
   south: number;
@@ -47,7 +48,7 @@ export async function searchLocation(query: string): Promise<NominatimResult[]> 
 
   const response = await fetch(`${NOMINATIM_API}?${params}`, {
     headers: {
-      'User-Agent': 'Zagreb-Plotter-App/1.0',
+      Accept: 'application/json',
     },
   });
 
@@ -56,6 +57,18 @@ export async function searchLocation(query: string): Promise<NominatimResult[]> 
   }
 
   return response.json();
+}
+
+/**
+ * Approximate area of a bounding box in square kilometers
+ */
+export function calculateBBoxAreaKm2(bbox: BoundingBox): number {
+  const latSpan = Math.abs(bbox.north - bbox.south);
+  const lonSpan = Math.abs(bbox.east - bbox.west);
+  const midLatRad = (((bbox.north + bbox.south) / 2) * Math.PI) / 180;
+  const heightKm = latSpan * 111.32;
+  const widthKm = lonSpan * 111.32 * Math.max(Math.abs(Math.cos(midLatRad)), 0.01);
+  return heightKm * widthKm;
 }
 
 /**
@@ -72,6 +85,17 @@ export async function fetchOSMData(
   }
 ): Promise<OverpassResponse> {
   const { south, west, north, east } = bbox;
+
+  if (north <= south || east <= west) {
+    throw new Error('Invalid map bounds. Please adjust the map view and try again.');
+  }
+
+  const areaKm2 = calculateBBoxAreaKm2(bbox);
+  if (areaKm2 > MAX_BBOX_AREA_KM2) {
+    throw new Error(
+      `Selected map area is too large (${areaKm2.toFixed(0)} km²). Please zoom in closer (maximum ${MAX_BBOX_AREA_KM2} km²) before generating.`
+    );
+  }
 
   // Build query based on selected layers
   const queries: string[] = [];
@@ -140,17 +164,21 @@ export function nominatimBBoxToBBox(bbox: [string, string, string, string]): Bou
  * Calculate bounding box from center point and radius (in kilometers)
  */
 export function calculateBBox(lat: number, lon: number, radiusKm: number): BoundingBox {
+  const safeRadiusKm = Math.max(0, radiusKm);
+  const clampedLat = Math.max(-85.05112878, Math.min(85.05112878, lat));
+  const cosLat = Math.max(Math.abs(Math.cos((clampedLat * Math.PI) / 180)), 1e-6);
+
   // Approximate degrees per kilometer at this latitude
   const latDegreesPerKm = 1 / 111.32;
-  const lonDegreesPerKm = 1 / (111.32 * Math.cos((lat * Math.PI) / 180));
+  const lonDegreesPerKm = 1 / (111.32 * cosLat);
 
-  const latDelta = (radiusKm / 2) * latDegreesPerKm;
-  const lonDelta = (radiusKm / 2) * lonDegreesPerKm;
+  const latDelta = safeRadiusKm * latDegreesPerKm;
+  const lonDelta = safeRadiusKm * lonDegreesPerKm;
 
   return {
-    south: lat - latDelta,
-    north: lat + latDelta,
-    west: lon - lonDelta,
-    east: lon + lonDelta,
+    south: Math.max(-85.05112878, clampedLat - latDelta),
+    north: Math.min(85.05112878, clampedLat + latDelta),
+    west: Math.max(-180, lon - lonDelta),
+    east: Math.min(180, lon + lonDelta),
   };
 }

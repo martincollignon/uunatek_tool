@@ -25,13 +25,8 @@ export function Ruler({
   const RULER_SIZE = 30; // Height/width of ruler in pixels
   const [dimensions, setDimensions] = useState({ width: 1200, height: 1200 });
 
-  // Transform offset for rotated coordinate system
-  // When rotated 90° CW: visual X becomes original Y, visual Y becomes -original X
-  // But since we want rulers to stay in portrait orientation, we need to map
-  // the pan offset to match the ruler's coordinate system
-  const effectiveOffset = isRotated
-    ? { x: offset.y, y: -offset.x }
-    : offset;
+  // Offset reported by FabricCanvas is already in visual screen-space pixels relative to canvas origin
+  const effectiveOffset = offset;
 
   // Scale font size based on zoom level for better readability
   const getFontSize = () => {
@@ -82,8 +77,10 @@ export function Ruler({
     ctx.fillStyle = textColor;
     ctx.font = `${FONT_SIZE}px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto`;
 
-    // Calculate dimensions
-    const lengthMm = isHorizontal ? canvasWidthMm : canvasHeightMm;
+    // Calculate dimensions (swap width/height when canvas view is rotated 90°)
+    const visualWidthMm = isRotated ? canvasHeightMm : canvasWidthMm;
+    const visualHeightMm = isRotated ? canvasWidthMm : canvasHeightMm;
+    const lengthMm = isHorizontal ? visualWidthMm : visualHeightMm;
 
     // Determine tick spacing based on zoom level for better readability
     let majorTickMm = 10; // Major ticks every 10mm by default

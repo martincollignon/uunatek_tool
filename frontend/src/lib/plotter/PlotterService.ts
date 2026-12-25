@@ -1,10 +1,8 @@
 /**
  * Plotter Service - High-level plotter control.
  *
- * Provides a unified interface for plotter operations that works in both
- * web (Web Serial API) and desktop (Tauri) environments.
- *
- * This replaces the previous Python backend API with direct browser/native communication.
+ * Manages serial connection lifecycle, GRBL v1.1 commands, pen/speed config,
+ * bounds validation, and plot execution across desktop (Tauri) and web (Web Serial).
  */
 
 import {
@@ -14,8 +12,19 @@ import {
   SerialPortInfo,
   SerialError,
   isSerialError,
+  formatErrorMessage,
 } from '../serial';
-import { GRBLCommands, PlotExecutor, PlotCommand, PlotProgress, GRBLStatus } from '../grbl';
+import {
+  GRBLCommands,
+  PlotExecutor,
+  PlotCommand,
+  PlotProgress,
+  GRBLStatus,
+  PenConfig,
+  DEFAULT_PEN_CONFIG,
+  PlotBoundsValidation,
+  validatePlotBounds as validatePlotBoundsFn,
+} from '../grbl';
 
 /** Plotter connection status */
 export interface PlotterStatus {
@@ -46,8 +55,6 @@ export interface PlotterServiceEvents {
 
 /**
  * High-level plotter service.
- *
- * Manages serial connection, GRBL commands, and plot execution.
  */
 export class PlotterService {
   private _connection: ISerialConnection | null = null;
@@ -61,11 +68,17 @@ export class PlotterService {
   };
   private _events: PlotterServiceEvents = {};
 
-  // Canvas settings
+  // Canvas & pen settings (persisted across reconnects)
   private _canvasWidthMm: number = 210;
   private _canvasHeightMm: number = 297;
+  private _penConfig: PenConfig = { ...DEFAULT_PEN_CONFIG };
 
-  // Auto-reconnect settings
+  // Concurrency & lifecycle guards
+  private _connectPromise: Promise<void> | null = null;
+  private _isPlotting: boolean = false;
+  private _isManualDisconnect: boolean = false;
+
+  // Auto-reconnect settings (only for unexpected USB disconnects)
   private _lastPort: string | null = null;
   private _reconnectAttempts: number = 0;
   private _maxReconnectAttempts: number = 3;
@@ -76,11 +89,21 @@ export class PlotterService {
   }
 
   get status(): PlotterStatus {
-    return { ...this._status };
+    return {
+      ...this._status,
+      position: this._status.position ? { ...this._status.position } : undefined,
+    };
   }
 
   get isConnected(): boolean {
-    return this._state === 'connected' || this._state === 'plotting' || this._state === 'paused';
+    return (
+      Boolean(this._connection?.isConnected) &&
+      (this._state === 'connected' || this._state === 'plotting' || this._state === 'paused')
+    );
+  }
+
+  get isPlotting(): boolean {
+    return this._isPlotting;
   }
 
   get isSerialSupported(): boolean {
@@ -101,11 +124,34 @@ export class PlotterService {
     }
   }
 
+  getPenConfig(): PenConfig {
+    return { ...this._penConfig };
+  }
+
+  setPenConfig(config: Partial<PenConfig>): void {
+    this._penConfig = {
+      ...this._penConfig,
+      ...config,
+    };
+    if (this._grbl) {
+      this._grbl.setPenConfig(this._penConfig);
+    }
+  }
+
+  validatePlotBounds(
+    commands: PlotCommand[],
+    paperWidthMm?: number,
+    paperHeightMm?: number
+  ): PlotBoundsValidation {
+    return validatePlotBoundsFn(
+      commands,
+      paperWidthMm ?? this._canvasWidthMm,
+      paperHeightMm ?? this._canvasHeightMm
+    );
+  }
+
   // === Connection ===
 
-  /**
-   * List available serial ports.
-   */
   async listPorts(): Promise<SerialPortInfo[]> {
     if (!this._connection) {
       this._connection = createSerialConnection();
@@ -114,11 +160,27 @@ export class PlotterService {
   }
 
   /**
-   * Connect to the plotter.
-   *
-   * @param port - Optional port path. Auto-detects if not provided.
+   * Connect to the plotter with concurrency protection.
    */
   async connect(port?: string): Promise<void> {
+    if (this._connectPromise) {
+      return this._connectPromise;
+    }
+
+    if (this.isConnected) {
+      return;
+    }
+
+    this._isManualDisconnect = false;
+
+    const promise = this._doConnect(port).finally(() => {
+      this._connectPromise = null;
+    });
+    this._connectPromise = promise;
+    return promise;
+  }
+
+  private async _doConnect(port?: string): Promise<void> {
     this._setState('connecting');
 
     try {
@@ -126,50 +188,74 @@ export class PlotterService {
         this._connection = createSerialConnection();
       }
 
-      // Set up disconnect handler
       this._connection.setEventHandlers({
-        onDisconnect: () => this._handleDisconnect(),
+        onDisconnect: () => {
+          void this._handleDisconnect();
+        },
         onError: (err) => this._handleError(err),
       });
 
       await this._connection.connect(port);
 
-      // Initialize GRBL commands
-      this._grbl = new GRBLCommands(this._connection);
+      // Initialize GRBL commands with current pen configuration
+      this._grbl = new GRBLCommands(this._connection, this._penConfig);
       await this._grbl.initialize();
 
-      // Create executor
+      // Create plot executor
       this._executor = new PlotExecutor(this._grbl, this._canvasWidthMm, this._canvasHeightMm);
 
-      // Update status
       this._status = {
         connected: true,
         penState: this._grbl.penState,
         motorsEnabled: true,
         portName: this._connection.portPath ?? undefined,
-        position: this._grbl.currentPosition,
+        position: { ...this._grbl.currentPosition },
       };
 
-      // Store port for potential reconnection
       this._lastPort = this._connection.portPath || port || null;
       this._reconnectAttempts = 0;
       this._isReconnecting = false;
 
       this._setState('connected');
-      this._events.onStatusUpdate?.(this._status);
+      this._emitStatus();
     } catch (err) {
-      this._setState('error');
+      const stillConnected = this._connection?.isConnected ?? false;
+      this._status = stillConnected
+        ? { ...this._status, connected: true }
+        : {
+            connected: false,
+            penState: 'unknown',
+            motorsEnabled: false,
+          };
+
+      this._setState(stillConnected ? 'connected' : 'error');
+      this._emitStatus();
       this._handleError(err);
       throw err;
     }
   }
 
   /**
-   * Disconnect from the plotter.
+   * Intentionally disconnect from the plotter.
+   * Clears last known port and prevents any auto-reconnection.
    */
   async disconnect(): Promise<void> {
+    this._isManualDisconnect = true;
+    this._lastPort = null;
+    this._reconnectAttempts = 0;
+    this._isReconnecting = false;
+
+    if (this._executor && this._isPlotting) {
+      this._executor.cancel();
+    }
+    this._isPlotting = false;
+
     if (this._connection) {
-      await this._connection.disconnect();
+      try {
+        await this._connection.disconnect();
+      } catch (err) {
+        console.warn('[PlotterService] Error during disconnect:', err);
+      }
     }
 
     this._grbl = null;
@@ -181,115 +267,111 @@ export class PlotterService {
     };
 
     this._setState('disconnected');
-    this._events.onStatusUpdate?.(this._status);
+    this._emitStatus();
   }
 
   // === Plotter Control ===
 
-  /**
-   * Query current plotter status.
-   */
   async getStatus(): Promise<GRBLStatus> {
     this._ensureConnected();
     return await this._grbl!.queryStatus();
   }
 
-  /**
-   * Home the plotter.
-   */
   async home(): Promise<void> {
     this._ensureConnected();
     await this._grbl!.home();
-    this._status.position = this._grbl!.currentPosition;
-    this._events.onStatusUpdate?.(this._status);
+    this._status.position = { ...this._grbl!.currentPosition };
+    this._status.penState = 'up';
+    this._emitStatus();
   }
 
-  /**
-   * Raise the pen.
-   */
   async penUp(): Promise<void> {
     this._ensureConnected();
     await this._grbl!.penUp();
     this._status.penState = 'up';
-    this._events.onStatusUpdate?.(this._status);
+    this._emitStatus();
   }
 
-  /**
-   * Lower the pen.
-   */
   async penDown(): Promise<void> {
     this._ensureConnected();
     await this._grbl!.penDown();
     this._status.penState = 'down';
-    this._events.onStatusUpdate?.(this._status);
+    this._emitStatus();
   }
 
-  /**
-   * Enable motors.
-   */
   async enableMotors(): Promise<void> {
     this._ensureConnected();
     await this._grbl!.enableMotors();
     this._status.motorsEnabled = true;
-    this._events.onStatusUpdate?.(this._status);
+    this._emitStatus();
   }
 
-  /**
-   * Disable motors (allows manual movement).
-   */
   async disableMotors(): Promise<void> {
     this._ensureConnected();
     await this._grbl!.disableMotors();
     this._status.motorsEnabled = false;
-    this._events.onStatusUpdate?.(this._status);
+    this._emitStatus();
   }
 
-  /**
-   * Move to absolute position.
-   */
   async moveTo(xMm: number, yMm: number, feedRate?: number): Promise<void> {
     this._ensureConnected();
     await this._grbl!.moveAbsolute(xMm, yMm, feedRate ?? null);
     await this._grbl!.waitForCompletion();
-    this._status.position = this._grbl!.currentPosition;
-    this._events.onStatusUpdate?.(this._status);
+    this._status.position = { ...this._grbl!.currentPosition };
+    this._emitStatus();
   }
 
   /**
-   * Emergency stop.
+   * Emergency stop:
+   * 1. Cancel executor & flush stream FIRST so no further G-code is written
+   * 2. Execute GRBL hardware soft reset (`\x18`) + unlock + pen up
    */
   async emergencyStop(): Promise<void> {
-    if (this._grbl) {
-      await this._grbl.emergencyStop();
-    }
     if (this._executor) {
       this._executor.cancel();
     }
-    this._setState('connected');
+    this._connection?.resetStream?.();
+    this._isPlotting = false;
+
+    if (this._grbl) {
+      try {
+        await this._grbl.emergencyStop();
+      } catch (err) {
+        console.warn('[PlotterService] Error during emergency stop:', err);
+      }
+    }
+
+    const stillConnected = this._connection?.isConnected ?? false;
+    this._status = {
+      ...this._status,
+      connected: stillConnected,
+      penState: stillConnected ? 'up' : 'unknown',
+    };
+    this._setState(stillConnected ? 'connected' : 'disconnected');
+    this._emitStatus();
   }
 
   // === Plotting ===
 
-  /**
-   * Start plotting.
-   *
-   * @param commands - Plot commands to execute
-   * @param side - Which side is being plotted (for progress reporting)
-   */
   async startPlot(commands: PlotCommand[], side: string = 'front'): Promise<boolean> {
     this._ensureConnected();
 
     if (!this._executor) {
-      throw new Error('Executor not initialized');
+      throw new Error('Plot executor is not initialized');
     }
 
+    if (this._isPlotting) {
+      throw new Error('A plot is already in progress');
+    }
+
+    this._isPlotting = true;
     this._setState('plotting');
 
     try {
       const result = await this._executor.execute(commands, {
         side,
         onProgress: (progress) => {
-          this._events.onProgress?.(progress);
+          this._events.onProgress?.({ ...progress });
 
           if (progress.state === 'paused') {
             this._setState('paused');
@@ -299,43 +381,52 @@ export class PlotterService {
         },
       });
 
-      this._setState('connected');
+      const stillConnected = this._connection?.isConnected ?? false;
+      this._status = {
+        ...this._status,
+        connected: stillConnected,
+        penState: stillConnected ? 'up' : 'unknown',
+      };
+      this._setState(stillConnected ? 'connected' : 'disconnected');
+      this._emitStatus();
       return result;
     } catch (err) {
-      this._setState('error');
+      // Recover cleanly to 'connected' if serial link is still alive instead of permanently locking into 'error'
+      const stillConnected = this._connection?.isConnected ?? false;
+      this._status = {
+        ...this._status,
+        connected: stillConnected,
+        penState: stillConnected ? 'up' : 'unknown',
+      };
+      this._setState(stillConnected ? 'connected' : 'disconnected');
+      this._emitStatus();
       this._handleError(err);
       throw err;
+    } finally {
+      this._isPlotting = false;
     }
   }
 
-  /**
-   * Pause current plot.
-   */
   pausePlot(): void {
-    if (this._executor) {
+    if (this._executor && this._isPlotting) {
       this._executor.pause();
       this._setState('paused');
     }
   }
 
-  /**
-   * Resume paused plot.
-   */
   resumePlot(): void {
-    if (this._executor) {
+    if (this._executor && this._isPlotting) {
       this._executor.resume();
       this._setState('plotting');
     }
   }
 
-  /**
-   * Cancel current plot.
-   */
   cancelPlot(): void {
     if (this._executor) {
       this._executor.cancel();
-      this._setState('connected');
     }
+    const stillConnected = this._connection?.isConnected ?? false;
+    this._setState(stillConnected ? 'connected' : 'disconnected');
   }
 
   // === Private Methods ===
@@ -353,50 +444,63 @@ export class PlotterService {
     }
   }
 
+  private _emitStatus(): void {
+    this._events.onStatusUpdate?.(this.status);
+  }
+
   private async _handleDisconnect(): Promise<void> {
-    // Prevent multiple simultaneous reconnection attempts
-    if (this._isReconnecting) {
-      console.log('[PlotterService] Already reconnecting, ignoring disconnect');
+    // NEVER auto-reconnect after an intentional manual disconnect
+    if (this._isManualDisconnect) {
       return;
     }
 
-    // Try to reconnect if we have a last known port
+    if (this._isReconnecting) {
+      return;
+    }
+
+    // Abort any active plot immediately
+    if (this._executor && this._isPlotting) {
+      this._executor.cancel();
+    }
+    this._isPlotting = false;
+
+    // Attempt auto-reconnect only if we had a known port and attempts remain
     if (this._lastPort && this._reconnectAttempts < this._maxReconnectAttempts) {
       this._isReconnecting = true;
       this._reconnectAttempts++;
 
-      console.log(`[PlotterService] Attempting reconnect ${this._reconnectAttempts}/${this._maxReconnectAttempts} to ${this._lastPort}`);
+      const portToRetry = this._lastPort;
+      console.log(
+        `[PlotterService] Attempting auto-reconnect ${this._reconnectAttempts}/${this._maxReconnectAttempts} to ${portToRetry}`
+      );
 
-      // Wait before reconnecting (exponential backoff)
-      const delay = 1000 * this._reconnectAttempts;
-      await new Promise(r => setTimeout(r, delay));
+      await new Promise((r) => setTimeout(r, 1000 * this._reconnectAttempts));
+
+      // Re-check manual disconnect flag in case user clicked Disconnect while waiting
+      if (this._isManualDisconnect) {
+        this._isReconnecting = false;
+        return;
+      }
 
       try {
-        // Clean up old connection
         this._grbl = null;
         this._executor = null;
         this._connection = null;
 
-        // Try to reconnect
-        await this.connect(this._lastPort);
-        console.log('[PlotterService] Reconnected successfully');
+        await this.connect(portToRetry);
         this._isReconnecting = false;
         return;
       } catch (err) {
         console.warn(`[PlotterService] Reconnect attempt ${this._reconnectAttempts} failed:`, err);
         this._isReconnecting = false;
 
-        // Try again if we haven't exhausted attempts
-        if (this._reconnectAttempts < this._maxReconnectAttempts) {
-          // Trigger another reconnect attempt
-          this._handleDisconnect();
+        if (!this._isManualDisconnect && this._reconnectAttempts < this._maxReconnectAttempts) {
+          void this._handleDisconnect();
           return;
         }
       }
     }
 
-    // No reconnection possible or all attempts exhausted
-    console.log('[PlotterService] Disconnected permanently');
     this._grbl = null;
     this._executor = null;
     this._isReconnecting = false;
@@ -406,8 +510,8 @@ export class PlotterService {
       motorsEnabled: false,
     };
     this._setState('disconnected');
+    this._emitStatus();
     this._events.onDisconnect?.();
-    this._events.onStatusUpdate?.(this._status);
   }
 
   private _handleError(err: unknown): void {
@@ -416,7 +520,7 @@ export class PlotterService {
     } else if (err instanceof Error) {
       this._events.onError?.(err);
     } else {
-      this._events.onError?.(new Error(String(err)));
+      this._events.onError?.(new Error(formatErrorMessage(err, 'Plotter error')));
     }
   }
 }

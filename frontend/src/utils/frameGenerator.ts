@@ -15,6 +15,16 @@ export interface FrameOptions {
   drawBorder?: boolean;   // default: true - if false, border is invisible (only used as boundary)
 }
 
+interface FrameMetadata {
+  isFrame: boolean;
+  frameType: FrameType;
+}
+
+function attachFrameMetadata<T extends object>(obj: T, metadata: FrameMetadata): T {
+  (obj as T & { data?: FrameMetadata }).data = metadata;
+  return obj;
+}
+
 /**
  * Creates a simple rectangular frame
  */
@@ -36,19 +46,17 @@ export function createSimpleFrame(options: FrameOptions): Rect | null {
   const frame = new Rect({
     left: marginMm * SCALE,
     top: marginMm * SCALE,
-    width: (canvasWidthMm - marginMm * 2) * SCALE,
-    height: (canvasHeightMm - marginMm * 2) * SCALE,
+    width: Math.max(1, (canvasWidthMm - marginMm * 2) * SCALE),
+    height: Math.max(1, (canvasHeightMm - marginMm * 2) * SCALE),
     stroke: strokeColor,
     strokeWidth: strokeWidthMm * SCALE,
     fill: 'transparent',
     strokeUniform: true,
     originX: 'left',  // Fabric 7 defaults to 'center'
     originY: 'top',   // Fabric 7 defaults to 'center'
-    // Custom metadata for identification
-    data: { isFrame: true, frameType: 'simple' },
   });
 
-  return frame;
+  return attachFrameMetadata(frame, { isFrame: true, frameType: 'simple' });
 }
 
 /**
@@ -74,8 +82,8 @@ export function createDoubleFrame(options: FrameOptions): Group | null {
   const outerRect = new Rect({
     left: 0,
     top: 0,
-    width: (canvasWidthMm - marginMm * 2) * SCALE,
-    height: (canvasHeightMm - marginMm * 2) * SCALE,
+    width: Math.max(1, (canvasWidthMm - marginMm * 2) * SCALE),
+    height: Math.max(1, (canvasHeightMm - marginMm * 2) * SCALE),
     stroke: strokeColor,
     strokeWidth: strokeWidthMm * SCALE,
     fill: 'transparent',
@@ -88,8 +96,8 @@ export function createDoubleFrame(options: FrameOptions): Group | null {
   const innerRect = new Rect({
     left: doubleGapMm * SCALE,
     top: doubleGapMm * SCALE,
-    width: (canvasWidthMm - marginMm * 2 - doubleGapMm * 2) * SCALE,
-    height: (canvasHeightMm - marginMm * 2 - doubleGapMm * 2) * SCALE,
+    width: Math.max(1, (canvasWidthMm - marginMm * 2 - doubleGapMm * 2) * SCALE),
+    height: Math.max(1, (canvasHeightMm - marginMm * 2 - doubleGapMm * 2) * SCALE),
     stroke: strokeColor,
     strokeWidth: strokeWidthMm * SCALE,
     fill: 'transparent',
@@ -98,13 +106,15 @@ export function createDoubleFrame(options: FrameOptions): Group | null {
     originY: 'top',   // Fabric 7 defaults to 'center'
   });
 
-  // Group both rectangles
+  // Group both rectangles with explicit top-left origin for Fabric 7
   const group = new Group([outerRect, innerRect], {
     left: marginMm * SCALE,
     top: marginMm * SCALE,
+    originX: 'left',
+    originY: 'top',
   });
 
-  return group;
+  return attachFrameMetadata(group, { isFrame: true, frameType: 'double' });
 }
 
 /**
@@ -129,8 +139,8 @@ export function createRoundedFrame(options: FrameOptions): Rect | null {
   const frame = new Rect({
     left: marginMm * SCALE,
     top: marginMm * SCALE,
-    width: (canvasWidthMm - marginMm * 2) * SCALE,
-    height: (canvasHeightMm - marginMm * 2) * SCALE,
+    width: Math.max(1, (canvasWidthMm - marginMm * 2) * SCALE),
+    height: Math.max(1, (canvasHeightMm - marginMm * 2) * SCALE),
     stroke: strokeColor,
     strokeWidth: strokeWidthMm * SCALE,
     fill: 'transparent',
@@ -139,11 +149,9 @@ export function createRoundedFrame(options: FrameOptions): Rect | null {
     ry: cornerRadiusMm * SCALE,
     originX: 'left',  // Fabric 7 defaults to 'center'
     originY: 'top',   // Fabric 7 defaults to 'center'
-    // Custom metadata for identification
-    data: { isFrame: true, frameType: 'rounded' },
   });
 
-  return frame;
+  return attachFrameMetadata(frame, { isFrame: true, frameType: 'rounded' });
 }
 
 /**
@@ -165,8 +173,8 @@ export function createOvalFrame(options: FrameOptions): Ellipse | null {
   }
 
   // Calculate radii (half of the available width/height after margins)
-  const rx = ((canvasWidthMm - marginMm * 2) / 2) * SCALE;
-  const ry = ((canvasHeightMm - marginMm * 2) / 2) * SCALE;
+  const rx = Math.max(1, ((canvasWidthMm - marginMm * 2) / 2) * SCALE);
+  const ry = Math.max(1, ((canvasHeightMm - marginMm * 2) / 2) * SCALE);
 
   const frame = new Ellipse({
     left: marginMm * SCALE,
@@ -179,9 +187,7 @@ export function createOvalFrame(options: FrameOptions): Ellipse | null {
     strokeUniform: true,
     originX: 'left',
     originY: 'top',
-    // Custom metadata for identification
-    data: { isFrame: true, frameType: 'oval' },
   });
 
-  return frame;
+  return attachFrameMetadata(frame, { isFrame: true, frameType: 'oval' });
 }

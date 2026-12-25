@@ -2,17 +2,38 @@ import { create } from 'zustand';
 import type { GalleryImage } from '../types';
 import * as imageGalleryDB from '../services/imageGalleryDB';
 
-// Helper function to generate a UUID
+// Helper function to generate a UUID with fallback when crypto.randomUUID is unavailable
 function generateId(): string {
-  return crypto.randomUUID();
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
 }
 
 // Helper function to convert data URL to Blob
 function dataURLtoBlob(dataURL: string): Blob {
-  const arr = dataURL.split(',');
-  const mimeMatch = arr[0].match(/:(.*?);/);
+  const commaIndex = dataURL.indexOf(',');
+  if (commaIndex === -1) {
+    throw new Error('Invalid data URL: missing comma separator');
+  }
+
+  const header = dataURL.slice(0, commaIndex);
+  const base64Data = dataURL.slice(commaIndex + 1);
+  const mimeMatch = header.match(/:(.*?);/);
   const mime = mimeMatch ? mimeMatch[1] : 'image/png';
-  const bstr = atob(arr[1]);
+  const bstr = atob(base64Data);
   let n = bstr.length;
   const u8arr = new Uint8Array(n);
   while (n--) {
@@ -115,6 +136,8 @@ interface ImageGalleryState {
   clearError: () => void;
 }
 
+let initializePromise: Promise<void> | null = null;
+
 export const useImageGalleryStore = create<ImageGalleryState>((set, get) => ({
   images: [],
   isLoading: false,
@@ -126,17 +149,27 @@ export const useImageGalleryStore = create<ImageGalleryState>((set, get) => ({
       return;
     }
 
+    if (initializePromise) {
+      return initializePromise;
+    }
+
     set({ isLoading: true, error: null });
 
-    try {
-      const images = await imageGalleryDB.getAllImages();
-      set({ images, isInitialized: true, isLoading: false });
-    } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message : 'Failed to initialize gallery';
-      set({ error: errorMessage, isLoading: false });
-      console.error('Failed to initialize image gallery:', error);
-    }
+    initializePromise = (async () => {
+      try {
+        const images = await imageGalleryDB.getAllImages();
+        set({ images, isInitialized: true, isLoading: false });
+      } catch (error) {
+        const errorMessage =
+          error instanceof Error ? error.message : 'Failed to initialize gallery';
+        set({ error: errorMessage, isLoading: false });
+        console.error('Failed to initialize image gallery:', error);
+      } finally {
+        initializePromise = null;
+      }
+    })();
+
+    return initializePromise;
   },
 
   addImage: async (imageDataUrl, source, metadata = {}) => {

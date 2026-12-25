@@ -1,104 +1,95 @@
 /**
- * Tauri serial plugin implementation for desktop serial communication.
+ * Native Tauri serial implementation for desktop serial communication.
  *
- * This implementation uses the tauri-plugin-serialplugin to communicate with
- * USB serial devices on macOS, Windows, and Linux.
- *
- * This is used when running as a Tauri desktop app, providing serial port
- * access on platforms where Web Serial API is not available (Safari, Firefox).
- *
- * IMPORTANT: This uses the event-driven listener API (startListening/listen/stopListening)
- * instead of polling reads to avoid blocking the UI thread.
- *
- * @see https://github.com/s00d/tauri-plugin-serialplugin
+ * Communicates directly with the Rust native async USB serial backend in
+ * `src-tauri/src/serial.rs` via Tauri commands and events (`@tauri-apps/api`).
  */
 
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   ISerialConnection,
   SerialPortInfo,
   ConnectionState,
   SerialConnectionEvents,
   SerialConnectionOptions,
+  SerialError,
   SUPPORTED_DEVICES,
   DEFAULT_SERIAL_OPTIONS,
   createSerialError,
+  isSerialError,
+  formatErrorMessage,
 } from './types';
 
-// Import types from the plugin
-import type { UnlistenFn } from '@tauri-apps/api/event';
+/** Payload returned by Rust `serial_list_ports` command */
+interface RustSerialPortDetails {
+  path: string;
+  port_type: string;
+  vid: number | null;
+  pid: number | null;
+  manufacturer: string | null;
+  product: string | null;
+  serial_number: string | null;
+}
 
-// Tauri plugin types - using the actual API from tauri-plugin-serialplugin
-type TauriSerialPortStatic = {
-  available_ports: () => Promise<Record<string, {
-    port_name: string;
-    port_type: string;
-  }>>;
-  available_ports_direct: () => Promise<Record<string, {
-    port_name: string;
-    port_type: string;
-    vid?: number;
-    pid?: number;
-    serial_number?: string;
-    manufacturer?: string;
-    product?: string;
-  }>>;
-};
+/** Payload emitted on `'serial:data'` event */
+interface SerialDataEvent {
+  path: string;
+  data: string;
+}
 
-type TauriSerialPortInstance = {
-  isOpen: boolean;
-  open: () => Promise<void>;
-  close: () => Promise<void>;
-  write: (data: string) => Promise<number>;
-  read: (options?: { timeout?: number; size?: number }) => Promise<string>;
-  startListening: () => Promise<void>;
-  stopListening: () => Promise<void>;
-  listen: (fn: (data: string) => void, isDecode?: boolean) => Promise<UnlistenFn>;
-  cancelListen: () => Promise<void>;
-};
+/** Payload emitted on `'serial:disconnect'` event */
+interface SerialDisconnectEvent {
+  path: string;
+  reason: string;
+}
 
-type TauriSerialPortConstructor = {
-  new(config: {
-    path: string;
-    baudRate: number;
-    dataBits?: string;
-    flowControl?: string;
-    parity?: string;
-    stopBits?: string;
-    timeout?: number;
-  }): TauriSerialPortInstance;
-} & TauriSerialPortStatic;
-
-// Pending command structure for non-blocking response handling
+/** Pending blocking command awaiting line-terminated GRBL response */
 interface PendingCommand {
   resolve: (value: string) => void;
-  reject: (error: Error) => void;
-  buffer: string;
+  reject: (error: SerialError) => void;
+  lines: string[];
   command: string;
-  startTime: number;
+  isGrbl: boolean;
   timeoutId: ReturnType<typeof setTimeout>;
 }
 
-// Queued command for character-counting streaming protocol
-interface QueuedCommand {
-  command: string;
-  charCount: number;  // Length including newline
+/** Pending real-time `?` status query (isolated from `ok` stream counting) */
+interface PendingStatusQuery {
+  resolve: (value: string) => void;
+  reject: (error: SerialError) => void;
+  timeoutId: ReturnType<typeof setTimeout>;
 }
 
-// GRBL RX buffer size (128 bytes, but we use 100 for safety margin with CH340 chips)
+/** Queued command for character-counting streaming protocol */
+interface QueuedCommand {
+  command: string;
+  charCount: number; // Length including newline
+}
+
+/** Waiter blocked on RX buffer space or stream drain */
+interface StreamWaiter {
+  resolve: () => void;
+  reject: (error: SerialError) => void;
+  timeoutId: ReturnType<typeof setTimeout> | null;
+  timeoutMs: number;
+}
+
+// GRBL RX buffer size (128 bytes in GRBL v1.1; 100 bytes leaves safe margin for CH340 chips)
 const GRBL_RX_BUFFER_SIZE = 100;
+const STREAM_MOVE_TIMEOUT_MS = 60000;
 
 // Connection retry configuration
-const MAX_CONNECTION_RETRIES = 3;
+const MAX_CONNECTION_RETRIES = 2;
 const BASE_RETRY_DELAY_MS = 500;
-const PORT_SETTLE_DELAY_MS = 150;
-const CLEANUP_STEP_DELAY_MS = 50;
+const PORT_SETTLE_DELAY_MS = 250;
+const WAKEUP_SETTLE_DELAY_MS = 200;
 
-// Cache the Tauri detection result to avoid repeated checks
+// Cache Tauri environment detection
 let _isTauriEnv: boolean | null = null;
 
-/** Check if running in Tauri environment */
+/** Check if running in Tauri desktop environment */
 export function isTauriEnvironment(): boolean {
-  // Return cached result if available
   if (_isTauriEnv !== null) {
     return _isTauriEnv;
   }
@@ -108,94 +99,65 @@ export function isTauriEnvironment(): boolean {
     return false;
   }
 
-  const windowObj = window as any;
-  const hasTauriInternals = '__TAURI_INTERNALS__' in window;
-  const hasTauri = '__TAURI__' in window;
-  const hasTauriMetadata = windowObj.__TAURI_METADATA__ !== undefined;
-  const hasTauriIpc = windowObj.__TAURI_IPC__ !== undefined;
+  const windowObj = window as unknown as Record<string, unknown>;
+  const detected =
+    '__TAURI_INTERNALS__' in window ||
+    windowObj.__TAURI_IPC__ !== undefined ||
+    '__TAURI__' in window ||
+    windowObj.__TAURI_METADATA__ !== undefined;
 
-  // Check for Tauri v2 internals (most reliable for v2)
-  if (hasTauriInternals) {
-    _isTauriEnv = true;
-    return true;
-  }
+  _isTauriEnv = detected;
+  return detected;
+}
 
-  // Check for IPC - this is the most reliable for Tauri v2
-  if (hasTauriIpc) {
-    _isTauriEnv = true;
-    return true;
-  }
+function formatHexId(id: number): string {
+  return id.toString(16).toUpperCase().padStart(4, '0');
+}
 
-  // Fallback check for legacy Tauri v1
-  if (hasTauri) {
-    _isTauriEnv = true;
-    return true;
-  }
+function isRealtimeCommand(command: string): boolean {
+  return command === '?' || command === '!' || command === '~' || command === '\x18';
+}
 
-  // Check if we can access Tauri metadata
-  if (hasTauriMetadata) {
-    _isTauriEnv = true;
-    return true;
-  }
-
-  _isTauriEnv = false;
-  return false;
+function isGrblLineCommand(command: string): boolean {
+  return (
+    command.startsWith('$') ||
+    command.startsWith('G') ||
+    command.startsWith('g') ||
+    command.startsWith('M') ||
+    command.startsWith('m')
+  );
 }
 
 /**
- * Get the Tauri serial plugin API with enums.
- * Throws if not in Tauri environment.
- */
-async function getTauriSerial(): Promise<{
-  SerialPort: TauriSerialPortConstructor;
-  DataBits: any;
-  FlowControl: any;
-  Parity: any;
-  StopBits: any;
-}> {
-  if (!isTauriEnvironment()) {
-    throw createSerialError(
-      'BROWSER_NOT_SUPPORTED',
-      'Not running in Tauri',
-      'This serial connection requires the Tauri desktop app.'
-    );
-  }
-
-  // Dynamic import to avoid bundling issues
-  const module = await import('tauri-plugin-serialplugin');
-  return {
-    SerialPort: module.SerialPort as unknown as TauriSerialPortConstructor,
-    DataBits: module.DataBits,
-    FlowControl: module.FlowControl,
-    Parity: module.Parity,
-    StopBits: module.StopBits,
-  };
-}
-
-/**
- * Tauri serial plugin-based serial connection.
- *
- * Uses the Tauri serial plugin for native serial communication on all platforms.
- * This implementation uses event-driven listeners for non-blocking I/O.
+ * Native Tauri serial connection backed by Rust `serialport` commands and events.
  */
 export class TauriSerialConnection implements ISerialConnection {
   private _state: ConnectionState = 'disconnected';
   private _portPath: string | null = null;
-  private _port: TauriSerialPortInstance | null = null;
   private _options: Required<SerialConnectionOptions> = { ...DEFAULT_SERIAL_OPTIONS };
   private _eventHandlers: SerialConnectionEvents = {};
+  private _isClosing: boolean = false;
 
-  // Event-driven listener state
-  private _unlistenFn: UnlistenFn | null = null;
+  // Tauri event listeners
+  private _unlistenData: UnlistenFn | null = null;
+  private _unlistenDisconnect: UnlistenFn | null = null;
+
+  // Line-buffered parser state
+  private _lineBuffer: string = '';
+
+  // Command / status query serialization
   private _pendingCommand: PendingCommand | null = null;
-  private _incomingBuffer: string = '';
+  private _pendingStatusQuery: PendingStatusQuery | null = null;
+  private _commandMutex: Promise<void> = Promise.resolve();
+  private _statusMutex: Promise<void> = Promise.resolve();
 
   // Character-counting streaming protocol state
   private _streamingEnabled: boolean = false;
-  private _streamQueue: QueuedCommand[] = [];  // Commands sent but not yet acknowledged
-  private _streamBufferUsed: number = 0;       // Characters currently in GRBL's RX buffer
-  private _streamWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
-  private _streamResponseBuffer: string = '';  // Buffer for streaming responses
+  private _streamPaused: boolean = false;
+  private _streamQueue: QueuedCommand[] = [];
+  private _streamBufferUsed: number = 0;
+  private _streamWaiters: StreamWaiter[] = [];
+  private _streamError: SerialError | null = null;
 
   get state(): ConnectionState {
     return this._state;
@@ -210,70 +172,89 @@ export class TauriSerialConnection implements ISerialConnection {
   }
 
   /**
-   * List available serial ports.
+   * List available serial ports from the Rust backend.
    */
   async listPorts(): Promise<SerialPortInfo[]> {
-    try {
-      console.log('[TauriSerial] Listing ports...');
-      const { SerialPort } = await getTauriSerial();
-      const ports = await SerialPort.available_ports_direct();
-      console.log('[TauriSerial] Raw ports from Tauri:', Object.keys(ports).length, 'ports');
+    if (!isTauriEnvironment()) {
+      throw createSerialError(
+        'BROWSER_NOT_SUPPORTED',
+        'Not running in Tauri',
+        'This serial connection requires the Tauri desktop app.'
+      );
+    }
 
-      const portList = Object.entries(ports).map(([path, info]) => {
+    try {
+      const rawPorts = await invoke<RustSerialPortDetails[]>('serial_list_ports');
+
+      // Prefer /dev/cu.* over /dev/tty.* on macOS if both appear
+      const cuSuffixes = new Set<string>();
+      for (const p of rawPorts) {
+        if (p.path.startsWith('/dev/cu.')) {
+          cuSuffixes.add(p.path.slice('/dev/cu.'.length));
+        }
+      }
+
+      const filtered = rawPorts.filter((p) => {
+        if (p.path.startsWith('/dev/tty.')) {
+          const suffix = p.path.slice('/dev/tty.'.length);
+          if (cuSuffixes.has(suffix)) {
+            return false;
+          }
+        }
+        return true;
+      });
+
+      const mapped: SerialPortInfo[] = filtered.map((info) => {
         let isCompatible = false;
         let deviceName: string | undefined;
 
-        // Enhanced logging for all USB devices
-        console.log('[TauriSerial] Port:', path, {
-          vid: info.vid,
-          pid: info.pid,
-          manufacturer: info.manufacturer,
-          product: info.product,
-          port_type: info.port_type
-        });
-
-        // Check if this matches a supported device
-        if (info.vid !== undefined && info.pid !== undefined) {
+        if (info.vid !== null && info.pid !== null) {
           for (const device of SUPPORTED_DEVICES) {
             if (info.vid === device.vid && info.pid === device.pid) {
               isCompatible = true;
               deviceName = device.name;
-              console.log('[TauriSerial] ✓ Matched device:', device.name, 'at', path);
               break;
             }
           }
-        } else {
-          // Log ports without VID/PID for debugging
-          if (path.includes('usb') || path.includes('usbmodem')) {
-            console.warn('[TauriSerial] USB port without VID/PID:', path);
-          }
         }
 
+        const descParts = [info.product, info.manufacturer].filter(
+          (v): v is string => Boolean(v && v.trim())
+        );
+        const description =
+          descParts.length > 0
+            ? descParts.join(' — ')
+            : deviceName || info.port_type || 'Serial Device';
+
+        const hwid =
+          info.vid !== null && info.pid !== null
+            ? `VID:${formatHexId(info.vid)} PID:${formatHexId(info.pid)}`
+            : undefined;
+
         return {
-          path,
-          description: info.product || info.manufacturer || info.port_type || 'Unknown Device',
-          hwid: info.vid && info.pid ? `VID:${info.vid.toString(16).toUpperCase()} PID:${info.pid.toString(16).toUpperCase()}` : undefined,
+          path: info.path,
+          description,
+          hwid,
           isCompatible,
           deviceName,
         };
       });
 
-      console.log('[TauriSerial] Processed', portList.length, 'ports,', portList.filter(p => p.isCompatible).length, 'compatible');
+      // Sort compatible devices first, then by path
+      mapped.sort((a, b) => {
+        if (a.isCompatible !== b.isCompatible) {
+          return a.isCompatible ? -1 : 1;
+        }
+        return a.path.localeCompare(b.path);
+      });
 
-      // On macOS, prefer /dev/cu.* over /dev/tty.* for outgoing connections
-      // Filter to only show cu.* devices if both exist for the same device
-      const cuPorts = portList.filter(p => p.path.includes('/dev/cu.'));
-      const ttyPorts = portList.filter(p => p.path.includes('/dev/tty.'));
-
-      if (cuPorts.length > 0 && ttyPorts.length > 0) {
-        console.log('[TauriSerial] Filtering to prefer', cuPorts.length, 'cu.* ports over', ttyPorts.length, 'tty.* ports on macOS');
-        return cuPorts;
-      }
-
-      return portList;
-    } catch (error) {
-      console.error('[TauriSerial] Failed to list ports:', error);
-      throw error;
+      return mapped;
+    } catch (err) {
+      throw createSerialError(
+        'NO_DEVICE_FOUND',
+        'Failed to list serial ports',
+        formatErrorMessage(err, 'Could not enumerate USB serial ports')
+      );
     }
   }
 
@@ -283,270 +264,87 @@ export class TauriSerialConnection implements ISerialConnection {
   async findPlotterPort(): Promise<string | null> {
     const ports = await this.listPorts();
     const compatible = ports.find((p) => p.isCompatible);
-    return compatible?.path || null;
+    return compatible?.path ?? null;
   }
 
   /**
-   * Connect to serial port with automatic retry on failure.
+   * Connect to a serial port with bounded retry on transient errors.
    */
   async connect(port?: string, options?: SerialConnectionOptions): Promise<void> {
-    console.log('[TauriSerial] connect() called, port:', port, 'state:', this._state);
+    if (!isTauriEnvironment()) {
+      throw createSerialError(
+        'BROWSER_NOT_SUPPORTED',
+        'Not running in Tauri',
+        'This serial connection requires the Tauri desktop app.'
+      );
+    }
 
     if (this.isConnected) {
-      console.log('[TauriSerial] Already connected, returning');
-      return; // Already connected
+      return;
     }
 
     this._options = { ...DEFAULT_SERIAL_OPTIONS, ...options };
-    let lastError: Error | null = null;
+    let lastError: unknown = null;
 
-    // Retry loop with exponential backoff
     for (let attempt = 1; attempt <= MAX_CONNECTION_RETRIES; attempt++) {
       try {
-        console.log(`[TauriSerial] Connection attempt ${attempt}/${MAX_CONNECTION_RETRIES}`);
         await this._attemptConnect(port);
-        console.log('[TauriSerial] Connection successful');
-        return; // Success!
+        return;
       } catch (err) {
-        lastError = err as Error;
-        console.warn(`[TauriSerial] Connection attempt ${attempt} failed:`, err);
+        lastError = err;
+        console.warn(`[TauriSerial] Connection attempt ${attempt}/${MAX_CONNECTION_RETRIES} failed:`, err);
 
-        // Don't retry for certain errors
-        if (err && typeof err === 'object' && 'code' in err) {
-          const code = (err as any).code;
-          if (code === 'NO_DEVICE_FOUND' || code === 'PERMISSION_DENIED') {
-            throw err; // No point retrying these
+        if (isSerialError(err)) {
+          if (
+            err.code === 'NO_DEVICE_FOUND' ||
+            err.code === 'PERMISSION_DENIED' ||
+            err.code === 'PORT_IN_USE'
+          ) {
+            this._state = 'error';
+            throw err;
           }
         }
 
         if (attempt < MAX_CONNECTION_RETRIES) {
-          // Clean up before retry
-          await this._cleanup();
-
-          // Exponential backoff
-          const delay = BASE_RETRY_DELAY_MS * attempt;
-          console.log(`[TauriSerial] Waiting ${delay}ms before retry...`);
-          await new Promise(r => setTimeout(r, delay));
+          await this._cleanup(true);
+          await this._delay(BASE_RETRY_DELAY_MS * attempt);
         }
       }
     }
 
-    // All retries failed
     this._state = 'error';
-    throw lastError || createSerialError(
+    if (isSerialError(lastError)) {
+      throw lastError;
+    }
+    throw createSerialError(
       'NO_DEVICE_FOUND',
       'Connection failed',
-      'Failed to connect after multiple attempts'
+      formatErrorMessage(lastError, 'Failed to connect to plotter')
     );
   }
 
   /**
-   * Single connection attempt (internal).
+   * Intentionally disconnect from the current port.
+   * Does NOT emit an unexpected disconnect event.
    */
-  private async _attemptConnect(port?: string): Promise<void> {
-    // Clean up any previous connection
-    await this._cleanup();
-
-    this._state = 'connecting';
-
-    // Declare portPath outside try-catch so it's accessible in catch block
-    let portPath: string | null = port || null;
-
-    try {
-      const { SerialPort, DataBits, FlowControl, Parity, StopBits } = await getTauriSerial();
-
-      // Find port to connect to if not provided
-      if (!portPath) {
-        portPath = await this.findPlotterPort();
-        if (!portPath) {
-          throw createSerialError(
-            'NO_DEVICE_FOUND',
-            'No compatible plotter found',
-            'Could not find an iDraw or compatible device. Please check the connection.'
-          );
-        }
-      }
-
-      // Allow port to settle after enumeration (helps with macOS race conditions)
-      await new Promise(r => setTimeout(r, PORT_SETTLE_DELAY_MS));
-
-      // Create a new SerialPort instance with configuration using enums
-      this._port = new SerialPort({
-        path: portPath,
-        baudRate: this._options.baudRate,
-        dataBits: DataBits.Eight,
-        flowControl: FlowControl.None,
-        parity: Parity.None,
-        stopBits: StopBits.One,
-        timeout: this._options.timeout
-      });
-
-      console.log('[TauriSerial] Opening port...');
-      await this._port.open();
-      console.log('[TauriSerial] Port opened successfully');
-
-      this._portPath = portPath;
-
-      // Small delay after open to let port stabilize
-      await new Promise(r => setTimeout(r, CLEANUP_STEP_DELAY_MS));
-
-      // Start event-driven listening (non-blocking)
-      console.log('[TauriSerial] Starting event-driven listener');
-      await this._port.startListening();
-
-      // Subscribe to incoming data via callback
-      this._unlistenFn = await this._port.listen((data: string) => {
-        this._handleIncomingData(data);
-      }, true); // isDecode=true to get string data
-
-      console.log('[TauriSerial] Listener started successfully');
-
-      this._state = 'connected';
-      this._eventHandlers.onConnect?.();
-    } catch (err) {
-      this._state = 'error';
-      console.error('[TauriSerial] Connection failed:', err);
-
-      // Clean up on failure
-      await this._cleanup();
-
-      if (err && typeof err === 'object' && 'code' in err) {
-        throw err; // Already a SerialError
-      }
-
-      // Extract error message
-      let errorMsg = String(err);
-      if (err && typeof err === 'object' && 'message' in err) {
-        errorMsg = String(err.message);
-      }
-
-      if (errorMsg.includes('Permission denied')) {
-        throw createSerialError(
-          'PERMISSION_DENIED',
-          'Permission denied',
-          'Access to the serial port was denied.'
-        );
-      }
-      if (errorMsg.includes('busy') || errorMsg.includes('in use')) {
-        throw createSerialError(
-          'PORT_IN_USE',
-          'Port already in use',
-          'The serial port is already open in another application.'
-        );
-      }
-      if (errorMsg.includes('Resource temporarily unavailable') || errorMsg.includes('EAGAIN')) {
-        throw createSerialError(
-          'PORT_IN_USE',
-          'Port temporarily unavailable',
-          'The serial port may still be releasing. Please wait a moment and try again.'
-        );
-      }
-
-      throw createSerialError(
-        'NO_DEVICE_FOUND',
-        'Connection failed',
-        `${errorMsg} (Port: ${portPath || 'unknown'})`
-      );
-    }
-  }
-
   async disconnect(): Promise<void> {
-    console.log('[TauriSerial] disconnect() called');
-    await this._cleanup();
-    this._state = 'disconnected';
-    this._eventHandlers.onDisconnect?.();
-    console.log('[TauriSerial] Disconnect complete');
+    this._isClosing = true;
+    try {
+      await this._cleanup(true);
+    } finally {
+      this._state = 'disconnected';
+      this._portPath = null;
+      this._isClosing = false;
+    }
   }
 
   /**
-   * Clean up all resources (listeners, port, pending commands).
-   *
-   * IMPORTANT: The order and delays here are critical to avoid issue #21
-   * (TypeError on port.close() with active listener). We must:
-   * 1. Unsubscribe listener FIRST
-   * 2. Add small delays between steps to let operations complete
-   * 3. Check port.isOpen before closing
+   * Send a command and wait for its complete GRBL response.
+   * Commands are serialized via a mutex. Status queries (`?`) use an isolated slot
+   * so they can run safely even during G-code streaming without stealing `ok`s.
    */
-  private async _cleanup(): Promise<void> {
-    console.log('[TauriSerial] _cleanup() starting...');
-
-    // Cancel any pending command FIRST
-    if (this._pendingCommand) {
-      clearTimeout(this._pendingCommand.timeoutId);
-      const err = new Error('Connection closed while waiting for response.');
-      (err as any).code = 'DEVICE_DISCONNECTED';
-      this._pendingCommand.reject(err);
-      this._pendingCommand = null;
-    }
-
-    // Cancel any streaming waiters
-    for (const waiter of this._streamWaiters) {
-      const err = new Error('Connection closed during streaming.');
-      (err as any).code = 'DEVICE_DISCONNECTED';
-      waiter.reject(err);
-    }
-    this._streamWaiters = [];
-    this._streamQueue = [];
-    this._streamBufferUsed = 0;
-    this._streamingEnabled = false;
-    this._streamResponseBuffer = '';
-
-    // Unsubscribe from listener BEFORE any port operations (critical for issue #21)
-    if (this._unlistenFn) {
-      try {
-        this._unlistenFn();
-        console.log('[TauriSerial] Listener unsubscribed');
-      } catch (err) {
-        console.warn('[TauriSerial] Error unsubscribing listener:', err);
-      }
-      this._unlistenFn = null;
-    }
-
-    // Small delay to let unsubscribe propagate
-    await new Promise(r => setTimeout(r, CLEANUP_STEP_DELAY_MS));
-
-    // Stop listening and close port with delays between each step
-    if (this._port) {
-      try {
-        await this._port.cancelListen();
-        console.log('[TauriSerial] cancelListen completed');
-      } catch (err) {
-        // Ignore - might already be cancelled
-      }
-
-      await new Promise(r => setTimeout(r, CLEANUP_STEP_DELAY_MS));
-
-      try {
-        await this._port.stopListening();
-        console.log('[TauriSerial] stopListening completed');
-      } catch (err) {
-        // Ignore - might already be stopped
-      }
-
-      await new Promise(r => setTimeout(r, CLEANUP_STEP_DELAY_MS));
-
-      // Only close if port is still open (avoids issue #21)
-      try {
-        if (this._port.isOpen) {
-          await this._port.close();
-          console.log('[TauriSerial] Port closed');
-        }
-      } catch (err) {
-        console.warn('[TauriSerial] Error closing port:', err);
-      }
-    }
-
-    this._port = null;
-    this._portPath = null;
-    this._incomingBuffer = '';
-    console.log('[TauriSerial] _cleanup() complete');
-  }
-
   async sendCommand(command: string, timeout: number = 5000): Promise<string> {
-    console.log('[TauriSerial] sendCommand called:', command, 'timeout:', timeout);
-
-    if (!this.isConnected || !this._port) {
-      console.error('[TauriSerial] Not connected!');
+    if (!this.isConnected || !this._portPath) {
       throw createSerialError(
         'DEVICE_DISCONNECTED',
         'Not connected',
@@ -554,180 +352,55 @@ export class TauriSerialConnection implements ISerialConnection {
       );
     }
 
-    // Wait for any pending command to complete
-    if (this._pendingCommand) {
-      console.error('[TauriSerial] Command already in progress');
+    // Real-time status query `?` produces `<...>` (never `ok`), so it is safe during streaming
+    if (command === '?') {
+      return this._enqueueStatusQuery(timeout);
+    }
+
+    // Reject blocking non-status commands while streaming is active so they never steal `ok`s
+    if (this._streamingEnabled) {
+      throw createSerialError(
+        'COMMAND_REJECTED',
+        'Streaming active',
+        'Cannot send a blocking command while G-code streaming is active.'
+      );
+    }
+
+    return this._enqueueCommand(command, timeout);
+  }
+
+  /**
+   * Send a real-time or fire-and-forget command without waiting for a response.
+   */
+  async sendCommandNoResponse(command: string): Promise<void> {
+    if (!this.isConnected || !this._portPath) {
+      throw createSerialError(
+        'DEVICE_DISCONNECTED',
+        'Not connected',
+        'Cannot send command: not connected to plotter.'
+      );
+    }
+
+    const cmdToSend = this._formatOutgoingCommand(command);
+    try {
+      await invoke<number>('serial_write', {
+        path: this._portPath,
+        data: cmdToSend,
+      });
+    } catch (err) {
       throw createSerialError(
         'INVALID_RESPONSE',
-        'Command in progress',
-        'Another command is already waiting for a response.'
+        'Write failed',
+        formatErrorMessage(err, 'Failed to write to serial port')
       );
     }
-
-    // Determine command type and line ending
-    const isGrblRealtime = ['?', '!', '~', '\x18'].includes(command);
-    const isGrblCommand = command.startsWith('$') || command.startsWith('G') || command.startsWith('M') || isGrblRealtime;
-
-    let cmdToSend: string;
-    if (isGrblRealtime) {
-      cmdToSend = command;
-    } else if (isGrblCommand) {
-      cmdToSend = `${command}\n`;
-    } else {
-      cmdToSend = `${command}\r`;
-    }
-
-    console.log('[TauriSerial] Will send:', JSON.stringify(cmdToSend));
-
-    // Create promise that will be resolved when response is complete
-    return new Promise<string>((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        if (this._pendingCommand) {
-          const partialResponse = this._pendingCommand.buffer;
-          this._pendingCommand = null;
-          reject(
-            createSerialError(
-              'RESPONSE_TIMEOUT',
-              'Response timeout',
-              `No response received within ${timeout}ms`,
-              { command, partialResponse }
-            )
-          );
-        }
-      }, timeout);
-
-      // Store pending command info
-      this._pendingCommand = {
-        resolve,
-        reject,
-        buffer: '',
-        command,
-        startTime: Date.now(),
-        timeoutId,
-      };
-
-      // Send command (non-blocking)
-      this._port!.write(cmdToSend).catch((err) => {
-        if (this._pendingCommand) {
-          clearTimeout(this._pendingCommand.timeoutId);
-          this._pendingCommand = null;
-        }
-        reject(
-          createSerialError(
-            'INVALID_RESPONSE',
-            'Write failed',
-            `Failed to send command: ${err}`
-          )
-        );
-      });
-    });
-  }
-
-  async sendCommandNoResponse(command: string): Promise<void> {
-    if (!this.isConnected || !this._port) {
-      throw createSerialError(
-        'DEVICE_DISCONNECTED',
-        'Not connected',
-        'Cannot send command: not connected to plotter.'
-      );
-    }
-
-    // Real-time commands don't need line ending
-    const isRealtime = ['!', '~', '?', '\x18'].includes(command);
-    let cmdToSend: string;
-
-    if (isRealtime) {
-      cmdToSend = command;
-    } else {
-      const isGrbl = command.startsWith('$') || command.startsWith('G') || command.startsWith('M');
-      const terminator = isGrbl ? '\n' : '\r';
-      cmdToSend = `${command}${terminator}`;
-    }
-
-    await this._port.write(cmdToSend);
-  }
-
-  setEventHandlers(events: SerialConnectionEvents): void {
-    this._eventHandlers = { ...this._eventHandlers, ...events };
-  }
-
-  // === Private Methods ===
-
-  /**
-   * Handle incoming data from the event-driven listener.
-   * This is called asynchronously whenever data arrives.
-   */
-  private _handleIncomingData(data: string): void {
-    // Always notify event handlers of incoming data
-    this._eventHandlers.onData?.(data);
-
-    // Route to streaming handler if in streaming mode
-    if (this._streamingEnabled && !this._pendingCommand) {
-      this._processStreamingResponse(data);
-      return;
-    }
-
-    // If no command is pending, just buffer for potential later use
-    if (!this._pendingCommand) {
-      this._incomingBuffer += data;
-      return;
-    }
-
-    // Append to pending command buffer
-    this._pendingCommand.buffer += data;
-    const response = this._pendingCommand.buffer;
-
-    // Check if response is complete based on command type
-    if (this._isResponseComplete(this._pendingCommand.command, response)) {
-      // Clear timeout and resolve
-      clearTimeout(this._pendingCommand.timeoutId);
-      const resolvedResponse = response.trim();
-      const pendingResolve = this._pendingCommand.resolve;
-      this._pendingCommand = null;
-      pendingResolve(resolvedResponse);
-    }
   }
 
   /**
-   * Check if a response is complete based on the command type.
-   */
-  private _isResponseComplete(command: string, response: string): boolean {
-    const trimmed = response.trim();
-    const lower = trimmed.toLowerCase();
-
-    // GRBL status query (?) ends with >
-    if (command === '?') {
-      return trimmed.endsWith('>');
-    }
-
-    // GRBL real-time commands (!, ~, Ctrl-X) - these typically have no response
-    // We shouldn't be using sendCommand() for these anyway, but handle gracefully
-    const isGrblRealtime = ['!', '~', '\x18'].includes(command);
-    if (isGrblRealtime) {
-      // Only complete if we get 'ok', otherwise timeout will handle it
-      return lower.includes('ok');
-    }
-
-    // GRBL/G-code commands - wait for ok, error, or alarm
-    const isGrblCommand = command.startsWith('$') || command.startsWith('G') || command.startsWith('M');
-    if (isGrblCommand) {
-      return lower.includes('ok') || lower.includes('error:') || lower.includes('alarm:');
-    }
-
-    // EBB/legacy commands - wait for proper line ending
-    return response.endsWith('\r\n') || response.endsWith('OK\r');
-  }
-
-  // === Character-Counting Streaming Protocol ===
-  // See: https://github.com/gnea/grbl/wiki/Grbl-v1.1-Interface
-
-  /**
-   * Stream a G-code command using character-counting protocol.
-   * This method only blocks if the RX buffer is too full.
-   * Much faster than sendCommand() for continuous motion commands.
+   * Stream a G-code line using GRBL v1.1 character-counting protocol.
    */
   async streamGcode(command: string): Promise<void> {
-    if (!this.isConnected || !this._port) {
+    if (!this.isConnected || !this._portPath) {
       throw createSerialError(
         'DEVICE_DISCONNECTED',
         'Not connected',
@@ -735,68 +408,180 @@ export class TauriSerialConnection implements ISerialConnection {
       );
     }
 
-    // Cannot use streaming while a regular command is pending
+    if (this._streamError) {
+      const err = this._streamError;
+      this._streamError = null;
+      throw err;
+    }
+
     if (this._pendingCommand) {
       throw createSerialError(
-        'INVALID_RESPONSE',
+        'COMMAND_REJECTED',
         'Command in progress',
-        'Cannot stream while a blocking command is pending. Use sendCommand() or streaming, not both.'
+        'Cannot stream while another blocking command is awaiting a response.'
       );
     }
 
-    // Enable streaming mode
     this._streamingEnabled = true;
 
-    const cmdToSend = `${command}\n`;
+    const cleanCmd = command.trim();
+    const cmdToSend = `${cleanCmd}\n`;
     const charCount = cmdToSend.length;
 
-    // Wait if buffer would overflow
+    // Wait for buffer room in GRBL's RX buffer
     while (this._streamBufferUsed + charCount > GRBL_RX_BUFFER_SIZE) {
-      // Wait for at least one response to free buffer space
-      await this._waitForStreamResponse();
+      if (this._streamError) {
+        const err = this._streamError;
+        this._streamError = null;
+        throw err;
+      }
+      if (!this._streamingEnabled || !this.isConnected) {
+        throw createSerialError(
+          'DEVICE_DISCONNECTED',
+          'Stream interrupted',
+          'Streaming was cancelled or the plotter disconnected.'
+        );
+      }
+      await this._waitForStreamResponse(STREAM_MOVE_TIMEOUT_MS);
     }
 
-    // Send command and track buffer usage
-    this._streamQueue.push({ command, charCount });
+    // Re-check after waking from wait
+    if (this._streamError) {
+      const err = this._streamError;
+      this._streamError = null;
+      throw err;
+    }
+    if (!this._streamingEnabled || !this.isConnected || !this._portPath) {
+      throw createSerialError(
+        'DEVICE_DISCONNECTED',
+        'Stream interrupted',
+        'Streaming was cancelled or the plotter disconnected.'
+      );
+    }
+
+    const entry: QueuedCommand = { command: cleanCmd, charCount };
+    this._streamQueue.push(entry);
     this._streamBufferUsed += charCount;
 
     try {
-      await this._port.write(cmdToSend);
+      await invoke<number>('serial_write', {
+        path: this._portPath,
+        data: cmdToSend,
+      });
     } catch (err) {
-      // Remove from queue on send failure
-      this._streamQueue.pop();
-      this._streamBufferUsed -= charCount;
+      const idx = this._streamQueue.lastIndexOf(entry);
+      if (idx >= 0) {
+        this._streamQueue.splice(idx, 1);
+        this._streamBufferUsed = Math.max(0, this._streamBufferUsed - charCount);
+      }
       throw createSerialError(
         'INVALID_RESPONSE',
         'Write failed',
-        `Failed to stream command: ${err}`
+        formatErrorMessage(err, 'Failed to stream G-code command')
       );
     }
   }
 
   /**
-   * Wait for all streamed commands to complete.
+   * Wait until GRBL has acknowledged all streamed commands.
    */
-  async waitForStreamComplete(timeoutMs: number = 60000): Promise<void> {
+  async waitForStreamComplete(timeoutMs: number = STREAM_MOVE_TIMEOUT_MS): Promise<void> {
+    if (this._streamError) {
+      const err = this._streamError;
+      this._streamError = null;
+      this._streamingEnabled = false;
+      throw err;
+    }
+
     if (!this._streamingEnabled || this._streamQueue.length === 0) {
       this._streamingEnabled = false;
       return;
     }
 
-    const startTime = Date.now();
+    const deadline = Date.now() + timeoutMs;
 
-    while (this._streamQueue.length > 0) {
-      if (Date.now() - startTime > timeoutMs) {
+    while (this._streamQueue.length > 0 && this._streamingEnabled) {
+      if (this._streamError) {
+        const err = this._streamError;
+        this._streamError = null;
+        this._streamingEnabled = false;
+        throw err;
+      }
+
+      const remaining = this._streamPaused
+        ? STREAM_MOVE_TIMEOUT_MS
+        : Math.max(1000, deadline - Date.now());
+
+      if (!this._streamPaused && Date.now() > deadline) {
+        this.resetStream();
         throw createSerialError(
           'RESPONSE_TIMEOUT',
           'Stream timeout',
-          `Timeout waiting for ${this._streamQueue.length} commands to complete`
+          `Timed out waiting for ${this._streamQueue.length} streamed commands to complete.`
         );
       }
-      await this._waitForStreamResponse();
+
+      await this._waitForStreamResponse(Math.min(remaining, STREAM_MOVE_TIMEOUT_MS));
+    }
+
+    if (this._streamError) {
+      const err = this._streamError;
+      this._streamError = null;
+      this._streamingEnabled = false;
+      throw err;
     }
 
     this._streamingEnabled = false;
+  }
+
+  /**
+   * Immediately cancel and flush all streaming queues and waiters (used on cancel / E-stop).
+   */
+  resetStream(): void {
+    const waiters = this._streamWaiters;
+    this._streamWaiters = [];
+    this._streamQueue = [];
+    this._streamBufferUsed = 0;
+    this._streamingEnabled = false;
+    this._streamPaused = false;
+    this._streamError = null;
+
+    const cancelErr = createSerialError(
+      'COMMAND_REJECTED',
+      'Stream reset',
+      'G-code stream was cancelled or reset.'
+    );
+
+    for (const waiter of waiters) {
+      if (waiter.timeoutId !== null) {
+        clearTimeout(waiter.timeoutId);
+        waiter.timeoutId = null;
+      }
+      waiter.reject(cancelErr);
+    }
+  }
+
+  /**
+   * Suspend or resume streaming timeouts while the plot is paused.
+   */
+  setStreamPaused(paused: boolean): void {
+    if (this._streamPaused === paused) return;
+    this._streamPaused = paused;
+
+    if (paused) {
+      for (const waiter of this._streamWaiters) {
+        if (waiter.timeoutId !== null) {
+          clearTimeout(waiter.timeoutId);
+          waiter.timeoutId = null;
+        }
+      }
+    } else {
+      for (const waiter of this._streamWaiters) {
+        if (waiter.timeoutId === null) {
+          this._armStreamWaiterTimeout(waiter);
+        }
+      }
+    }
   }
 
   /**
@@ -813,95 +598,617 @@ export class TauriSerialConnection implements ISerialConnection {
     };
   }
 
-  /**
-   * Wait for a single streaming response.
-   */
-  private _waitForStreamResponse(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      // Set a timeout
-      const timeoutId = setTimeout(() => {
-        const idx = this._streamWaiters.findIndex(w => w.resolve === resolve);
-        if (idx >= 0) {
-          this._streamWaiters.splice(idx, 1);
-        }
-        reject(createSerialError(
-          'RESPONSE_TIMEOUT',
-          'Stream response timeout',
-          'Timeout waiting for GRBL response during streaming'
-        ));
-      }, 10000);
+  setEventHandlers(events: SerialConnectionEvents): void {
+    this._eventHandlers = { ...this._eventHandlers, ...events };
+  }
 
-      this._streamWaiters.push({
-        resolve: () => {
-          clearTimeout(timeoutId);
-          resolve();
-        },
-        reject: (err) => {
-          clearTimeout(timeoutId);
-          reject(err);
-        },
+  // === Private Connection Helpers ===
+
+  private async _attemptConnect(port?: string): Promise<void> {
+    await this._cleanup(true);
+
+    this._state = 'connecting';
+    this._isClosing = false;
+    let portPath: string | null = port || null;
+
+    try {
+      if (!portPath) {
+        portPath = await this.findPlotterPort();
+        if (!portPath) {
+          throw createSerialError(
+            'NO_DEVICE_FOUND',
+            'No compatible plotter found',
+            'Could not find an iDraw or compatible USB serial plotter. Please check the USB cable and power.'
+          );
+        }
+      }
+
+      // Open port at configured baud rate (115200 default)
+      await invoke<void>('serial_open', {
+        path: portPath,
+        baudRate: this._options.baudRate,
+      });
+
+      this._portPath = portPath;
+      this._lineBuffer = '';
+
+      // Subscribe to incoming data and disconnect events BEFORE sending wakeup
+      const targetPath = portPath;
+      this._unlistenData = await listen<SerialDataEvent>('serial:data', (event) => {
+        if (event.payload.path === targetPath) {
+          this._handleIncomingData(event.payload.data);
+        }
+      });
+
+      this._unlistenDisconnect = await listen<SerialDisconnectEvent>('serial:disconnect', (event) => {
+        if (event.payload.path === targetPath && !this._isClosing) {
+          this._handleUnexpectedDisconnect(event.payload.reason);
+        }
+      });
+
+      // Assert DTR/RTS (non-fatal if adapter doesn't support control lines)
+      try {
+        await invoke<void>('serial_set_control_lines', {
+          path: targetPath,
+          dtr: true,
+          rts: true,
+        });
+      } catch (err) {
+        console.warn('[TauriSerial] Could not set DTR/RTS control lines (non-fatal):', err);
+      }
+
+      // Allow controller / USB-serial bridge to settle
+      await this._delay(PORT_SETTLE_DELAY_MS);
+
+      // Send wakeup sequence and flush startup banner
+      await invoke<number>('serial_write', {
+        path: targetPath,
+        data: '\r\n\r\n',
+      });
+      await this._delay(WAKEUP_SETTLE_DELAY_MS);
+      this._lineBuffer = '';
+
+      // Verify device actually responds before marking connected
+      const verified = await this._verifyConnection(targetPath);
+      if (!verified) {
+        throw createSerialError(
+          'NOT_RESPONDING',
+          'Plotter not responding',
+          `Opened ${targetPath} at ${this._options.baudRate} baud, but received no GRBL response. Verify power and baud rate.`
+        );
+      }
+
+      this._state = 'connected';
+      this._eventHandlers.onConnect?.();
+    } catch (err) {
+      this._state = 'error';
+      await this._cleanup(true);
+
+      if (isSerialError(err)) {
+        throw err;
+      }
+
+      const errorMsg = formatErrorMessage(err, 'Failed to open serial port');
+      const lower = errorMsg.toLowerCase();
+
+      if (lower.includes('permission denied') || lower.includes('access is denied')) {
+        throw createSerialError(
+          'PERMISSION_DENIED',
+          'Permission denied',
+          `Access to serial port ${portPath || 'unknown'} was denied.`
+        );
+      }
+      if (
+        lower.includes('busy') ||
+        lower.includes('in use') ||
+        lower.includes('resource temporarily unavailable') ||
+        lower.includes('eagain')
+      ) {
+        throw createSerialError(
+          'PORT_IN_USE',
+          'Port already in use',
+          `Serial port ${portPath || 'unknown'} is already open in another application.`
+        );
+      }
+
+      throw createSerialError(
+        'NO_DEVICE_FOUND',
+        'Connection failed',
+        `${errorMsg}${portPath ? ` (Port: ${portPath})` : ''}`
+      );
+    }
+  }
+
+  /**
+   * Verify the connected device speaks GRBL by querying `?` or `$I`
+   * while `_state === 'connecting'`.
+   */
+  private async _verifyConnection(path: string): Promise<boolean> {
+    // Attempt 1: query status `?`
+    try {
+      const statusResp = await this._sendRawStatusQuery(2000);
+      if (/^<.+>$/.test(statusResp.trim())) {
+        return true;
+      }
+    } catch {
+      // Fall through to $I
+    }
+
+    // Attempt 2: query build info `$I`
+    try {
+      const infoResp = await this._sendRawCommand('$I', 2000);
+      if (infoResp.trim().length > 0) {
+        return true;
+      }
+    } catch {
+      // Fall through to post-reset retry
+    }
+
+    // Attempt 3: Some Arduino/DrawCore boards reset on DTR toggle and take ~1.2s to boot
+    await this._delay(1200);
+    try {
+      await invoke<number>('serial_write', { path, data: '\r\n\r\n' });
+      await this._delay(WAKEUP_SETTLE_DELAY_MS);
+      this._lineBuffer = '';
+
+      const statusResp = await this._sendRawStatusQuery(2000);
+      if (/^<.+>$/.test(statusResp.trim())) {
+        return true;
+      }
+    } catch {
+      // Try $I one last time
+      try {
+        const infoResp = await this._sendRawCommand('$I', 2000);
+        if (infoResp.trim().length > 0) {
+          return true;
+        }
+      } catch {
+        return false;
+      }
+    }
+
+    return false;
+  }
+
+  private _handleUnexpectedDisconnect(reason: string): void {
+    console.warn('[TauriSerial] Unexpected disconnect:', reason);
+    void this._cleanup(false);
+    this._state = 'disconnected';
+    this._portPath = null;
+
+    this._eventHandlers.onDisconnect?.();
+    this._eventHandlers.onError?.(
+      createSerialError(
+        'DEVICE_DISCONNECTED',
+        'USB connection lost',
+        reason || 'The plotter was unexpectedly disconnected.'
+      )
+    );
+  }
+
+  /**
+   * Clean up listeners, pending commands, stream waiters, and optionally close the Rust port.
+   */
+  private async _cleanup(closePort: boolean): Promise<void> {
+    const disconnectErr = createSerialError(
+      'DEVICE_DISCONNECTED',
+      'Connection closed',
+      'Serial connection closed while waiting for response.'
+    );
+
+    if (this._pendingCommand) {
+      clearTimeout(this._pendingCommand.timeoutId);
+      const pending = this._pendingCommand;
+      this._pendingCommand = null;
+      pending.reject(disconnectErr);
+    }
+
+    if (this._pendingStatusQuery) {
+      clearTimeout(this._pendingStatusQuery.timeoutId);
+      const pending = this._pendingStatusQuery;
+      this._pendingStatusQuery = null;
+      pending.reject(disconnectErr);
+    }
+
+    const waiters = this._streamWaiters;
+    this._streamWaiters = [];
+    this._streamQueue = [];
+    this._streamBufferUsed = 0;
+    this._streamingEnabled = false;
+    this._streamPaused = false;
+    this._streamError = null;
+    for (const waiter of waiters) {
+      if (waiter.timeoutId !== null) {
+        clearTimeout(waiter.timeoutId);
+        waiter.timeoutId = null;
+      }
+      waiter.reject(disconnectErr);
+    }
+
+    if (this._unlistenData) {
+      try {
+        this._unlistenData();
+      } catch {
+        // Ignore unlisten errors
+      }
+      this._unlistenData = null;
+    }
+
+    if (this._unlistenDisconnect) {
+      try {
+        this._unlistenDisconnect();
+      } catch {
+        // Ignore unlisten errors
+      }
+      this._unlistenDisconnect = null;
+    }
+
+    const pathToClose = this._portPath;
+    this._portPath = null;
+    this._lineBuffer = '';
+
+    if (closePort && pathToClose && isTauriEnvironment()) {
+      try {
+        await invoke<void>('serial_close', { path: pathToClose });
+      } catch (err) {
+        console.warn('[TauriSerial] Error closing serial port:', err);
+      }
+    }
+  }
+
+  // === Command Queuing & Raw I/O ===
+
+  private _enqueueCommand(command: string, timeout: number): Promise<string> {
+    const run = async (): Promise<string> => {
+      if (!this.isConnected || !this._portPath) {
+        throw createSerialError(
+          'DEVICE_DISCONNECTED',
+          'Not connected',
+          'Cannot send command: not connected to plotter.'
+        );
+      }
+      if (this._streamingEnabled) {
+        throw createSerialError(
+          'COMMAND_REJECTED',
+          'Streaming active',
+          'Cannot send a blocking command while G-code streaming is active.'
+        );
+      }
+      return this._sendRawCommand(command, timeout);
+    };
+
+    const result = this._commandMutex.then(run, run);
+    this._commandMutex = result.then(
+      () => undefined,
+      () => undefined
+    );
+    return result;
+  }
+
+  private _enqueueStatusQuery(timeout: number): Promise<string> {
+    const run = async (): Promise<string> => {
+      if (!this.isConnected || !this._portPath) {
+        throw createSerialError(
+          'DEVICE_DISCONNECTED',
+          'Not connected',
+          'Cannot query status: not connected to plotter.'
+        );
+      }
+      return this._sendRawStatusQuery(timeout);
+    };
+
+    const result = this._statusMutex.then(run, run);
+    this._statusMutex = result.then(
+      () => undefined,
+      () => undefined
+    );
+    return result;
+  }
+
+  /**
+   * Send a line-based command (works during both `'connecting'` and `'connected'` states).
+   */
+  private _sendRawCommand(command: string, timeout: number): Promise<string> {
+    const path = this._portPath;
+    if (!path || (this._state !== 'connected' && this._state !== 'connecting')) {
+      return Promise.reject(
+        createSerialError(
+          'DEVICE_DISCONNECTED',
+          'Not connected',
+          'Cannot send command: serial port is not open.'
+        )
+      );
+    }
+
+    const cmdToSend = this._formatOutgoingCommand(command);
+    const isGrbl = isGrblLineCommand(command) || isRealtimeCommand(command);
+
+    return new Promise<string>((resolve, reject) => {
+      const pending: PendingCommand = {
+        resolve,
+        reject,
+        lines: [],
+        command,
+        isGrbl,
+        timeoutId: setTimeout(() => {
+          if (this._pendingCommand === pending) {
+            this._pendingCommand = null;
+            reject(
+              createSerialError(
+                'RESPONSE_TIMEOUT',
+                'Response timeout',
+                `No response received for "${command}" within ${timeout}ms`,
+                { command, partialResponse: pending.lines.join('\n') }
+              )
+            );
+          }
+        }, timeout),
+      };
+
+      this._pendingCommand = pending;
+
+      invoke<number>('serial_write', { path, data: cmdToSend }).catch((err) => {
+        if (this._pendingCommand === pending) {
+          clearTimeout(pending.timeoutId);
+          this._pendingCommand = null;
+          reject(
+            createSerialError(
+              'INVALID_RESPONSE',
+              'Write failed',
+              formatErrorMessage(err, `Failed to send command "${command}"`)
+            )
+          );
+        }
       });
     });
   }
 
   /**
-   * Process streaming response data.
-   * Called from _handleIncomingData when in streaming mode.
+   * Send real-time `?` status query (works during `'connecting'`, `'connected'`, and streaming).
    */
-  private _processStreamingResponse(data: string): void {
-    this._streamResponseBuffer += data;
+  private _sendRawStatusQuery(timeout: number): Promise<string> {
+    const path = this._portPath;
+    if (!path || (this._state !== 'connected' && this._state !== 'connecting')) {
+      return Promise.reject(
+        createSerialError(
+          'DEVICE_DISCONNECTED',
+          'Not connected',
+          'Cannot query status: serial port is not open.'
+        )
+      );
+    }
 
-    // Process complete responses (ok, error:X, ALARM:X)
-    const lines = this._streamResponseBuffer.split('\n');
+    return new Promise<string>((resolve, reject) => {
+      const pending: PendingStatusQuery = {
+        resolve,
+        reject,
+        timeoutId: setTimeout(() => {
+          if (this._pendingStatusQuery === pending) {
+            this._pendingStatusQuery = null;
+            reject(
+              createSerialError(
+                'RESPONSE_TIMEOUT',
+                'Status query timeout',
+                `No GRBL status report received within ${timeout}ms`
+              )
+            );
+          }
+        }, timeout),
+      };
 
-    // Keep incomplete line in buffer
-    this._streamResponseBuffer = lines.pop() || '';
+      this._pendingStatusQuery = pending;
 
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
+      invoke<number>('serial_write', { path, data: '?' }).catch((err) => {
+        if (this._pendingStatusQuery === pending) {
+          clearTimeout(pending.timeoutId);
+          this._pendingStatusQuery = null;
+          reject(
+            createSerialError(
+              'INVALID_RESPONSE',
+              'Write failed',
+              formatErrorMessage(err, 'Failed to send status query')
+            )
+          );
+        }
+      });
+    });
+  }
 
-      const lower = trimmed.toLowerCase();
+  private _formatOutgoingCommand(command: string): string {
+    if (isRealtimeCommand(command)) {
+      return command;
+    }
+    if (isGrblLineCommand(command)) {
+      return `${command}\n`;
+    }
+    return `${command}\r`;
+  }
 
-      if (lower === 'ok') {
-        // Command completed successfully - free buffer space
+  // === Line-Buffered Incoming Data Parser ===
+
+  private _handleIncomingData(chunk: string): void {
+    this._eventHandlers.onData?.(chunk);
+
+    this._lineBuffer += chunk;
+    const lines = this._lineBuffer.split(/\r?\n/);
+    // Keep any trailing incomplete line in the buffer
+    this._lineBuffer = lines.pop() ?? '';
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      this._processLine(line);
+    }
+  }
+
+  private _processLine(line: string): void {
+    // 1. GRBL real-time status report: <Idle|MPos:...>
+    if (/^<.+>$/.test(line)) {
+      if (this._pendingStatusQuery) {
+        const pending = this._pendingStatusQuery;
+        this._pendingStatusQuery = null;
+        clearTimeout(pending.timeoutId);
+        pending.resolve(line);
+      }
+      return;
+    }
+
+    const isOk = line === 'ok';
+    const errorMatch = /^error:(\d+)/i.exec(line);
+    const alarmMatch = /^ALARM:(\d+)/i.exec(line);
+    const isInfoLine = /^Grbl\s/i.test(line) || /^\[.+\]$/.test(line);
+
+    // 2. Active G-code streaming mode
+    if (this._streamingEnabled) {
+      if (isOk) {
         if (this._streamQueue.length > 0) {
           const completed = this._streamQueue.shift()!;
-          this._streamBufferUsed -= completed.charCount;
-
-          // Notify one waiter
-          if (this._streamWaiters.length > 0) {
-            const waiter = this._streamWaiters.shift()!;
-            waiter.resolve();
-          }
+          this._streamBufferUsed = Math.max(0, this._streamBufferUsed - completed.charCount);
         }
-      } else if (lower.startsWith('error:')) {
-        // Error response - free buffer space but log warning
-        console.warn('[TauriSerial] Streaming error:', trimmed);
-        if (this._streamQueue.length > 0) {
-          const failed = this._streamQueue.shift()!;
-          this._streamBufferUsed -= failed.charCount;
-          console.warn('[TauriSerial] Failed command:', failed.command);
-
-          // Still notify waiter (let higher level handle errors)
-          if (this._streamWaiters.length > 0) {
-            const waiter = this._streamWaiters.shift()!;
-            waiter.resolve();  // Resolve, don't reject - error handling is at higher level
-          }
-        }
-      } else if (lower.startsWith('alarm:')) {
-        // Alarm - reject all waiters
-        console.error('[TauriSerial] ALARM during streaming:', trimmed);
-        const err = createSerialError('COMMAND_REJECTED', 'GRBL Alarm', trimmed);
-        for (const waiter of this._streamWaiters) {
-          waiter.reject(err as unknown as Error);
-        }
-        this._streamWaiters = [];
-        this._streamQueue = [];
-        this._streamBufferUsed = 0;
+        this._wakeNextStreamWaiter();
+        return;
       }
-      // Ignore status responses (<...>) and other messages during streaming
+
+      if (errorMatch) {
+        const failed = this._streamQueue.shift();
+        if (failed) {
+          this._streamBufferUsed = Math.max(0, this._streamBufferUsed - failed.charCount);
+        }
+        const err = createSerialError(
+          'COMMAND_REJECTED',
+          `GRBL rejected command (error:${errorMatch[1]})`,
+          failed ? `Command "${failed.command}" failed with ${line}` : line,
+          { grblErrorCode: errorMatch[1], command: failed?.command }
+        );
+        this._failStream(err);
+        return;
+      }
+
+      if (alarmMatch) {
+        const err = createSerialError(
+          'COMMAND_REJECTED',
+          `GRBL alarm triggered (ALARM:${alarmMatch[1]})`,
+          line,
+          { alarmCode: alarmMatch[1] }
+        );
+        this._failStream(err);
+        return;
+      }
+
+      // Ignore informational lines (e.g. [MSG:...]) during streaming
+      return;
     }
+
+    // 3. Blocking command mode
+    if (this._pendingCommand) {
+      const pending = this._pendingCommand;
+
+      if (isOk || errorMatch || alarmMatch) {
+        pending.lines.push(line);
+        this._pendingCommand = null;
+        clearTimeout(pending.timeoutId);
+        pending.resolve(pending.lines.join('\n'));
+        return;
+      }
+
+      if (isInfoLine || pending.isGrbl) {
+        // Accumulate multi-line outputs (e.g. [VER:...], [OPT:...], $0=...) until `ok`
+        pending.lines.push(line);
+        return;
+      }
+
+      // Non-GRBL legacy commands (e.g. EBB 'V' -> 'EBBv13...' or 'OK')
+      pending.lines.push(line);
+      this._pendingCommand = null;
+      clearTimeout(pending.timeoutId);
+      pending.resolve(pending.lines.join('\n'));
+      return;
+    }
+
+    // 4. Unsolicited alarm when idle
+    if (alarmMatch) {
+      this._eventHandlers.onError?.(
+        createSerialError(
+          'COMMAND_REJECTED',
+          `GRBL alarm triggered (ALARM:${alarmMatch[1]})`,
+          line,
+          { alarmCode: alarmMatch[1] }
+        )
+      );
+    }
+  }
+
+  // === Streaming Waiter Helpers ===
+
+  private _waitForStreamResponse(timeoutMs: number): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const waiter: StreamWaiter = {
+        resolve: () => {
+          if (waiter.timeoutId !== null) {
+            clearTimeout(waiter.timeoutId);
+            waiter.timeoutId = null;
+          }
+          resolve();
+        },
+        reject: (err: SerialError) => {
+          if (waiter.timeoutId !== null) {
+            clearTimeout(waiter.timeoutId);
+            waiter.timeoutId = null;
+          }
+          reject(err);
+        },
+        timeoutId: null,
+        timeoutMs,
+      };
+
+      this._streamWaiters.push(waiter);
+
+      if (!this._streamPaused) {
+        this._armStreamWaiterTimeout(waiter);
+      }
+    });
+  }
+
+  private _armStreamWaiterTimeout(waiter: StreamWaiter): void {
+    waiter.timeoutId = setTimeout(() => {
+      waiter.timeoutId = null;
+      const idx = this._streamWaiters.indexOf(waiter);
+      if (idx >= 0) {
+        this._streamWaiters.splice(idx, 1);
+      }
+      waiter.reject(
+        createSerialError(
+          'RESPONSE_TIMEOUT',
+          'Stream response timeout',
+          `No GRBL acknowledgement received within ${Math.round(waiter.timeoutMs / 1000)}s during streaming.`
+        )
+      );
+    }, waiter.timeoutMs);
+  }
+
+  private _wakeNextStreamWaiter(): void {
+    const waiter = this._streamWaiters.shift();
+    if (waiter) {
+      waiter.resolve();
+    }
+  }
+
+  private _failStream(err: SerialError): void {
+    const waiters = this._streamWaiters;
+    this._streamWaiters = [];
+    this._streamQueue = [];
+    this._streamBufferUsed = 0;
+    this._streamingEnabled = false;
+    this._streamPaused = false;
+    this._streamError = waiters.length === 0 ? err : null;
+
+    for (const waiter of waiters) {
+      waiter.reject(err);
+    }
+  }
+
+  private _delay(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 }
 

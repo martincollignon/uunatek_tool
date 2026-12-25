@@ -1,7 +1,5 @@
 /**
- * GRBL types and interfaces.
- *
- * Defines types for GRBL controller state, status, and commands.
+ * GRBL v1.1 types and interfaces for UUNA TEK iDraw / DrawCore plotters.
  */
 
 /** GRBL machine states */
@@ -20,9 +18,33 @@ export type GRBLState =
 /** Pen state */
 export type PenState = 'up' | 'down' | 'unknown';
 
-/** Parsed GRBL status response */
+/** Pen actuation mode */
+export type PenMode = 'z-axis' | 'servo';
+
+/** Configurable pen and plotting speed settings */
+export interface PenConfig {
+  mode: PenMode;
+  penUpValue: number;    // Z height in mm (default 0) or servo PWM S-value (default 0 -> M5)
+  penDownValue: number;  // Z height in mm (default 5) or servo PWM S-value (default 500 -> M3 S500)
+  penDelayMs: number;    // Dwell delay in ms after pen up/down (default 150)
+  drawSpeed: number;     // Drawing feed rate in mm/min (default 2500)
+  travelSpeed: number;   // Travel speed in mm/min (default 2500)
+}
+
+/** Default pen configuration for DrawCore UUNA TEK iDraw 2.0 */
+export const DEFAULT_PEN_CONFIG: PenConfig = {
+  mode: 'z-axis',
+  penUpValue: 0,
+  penDownValue: 5,
+  penDelayMs: 150,
+  drawSpeed: 2500,
+  travelSpeed: 2500,
+};
+
+/** Parsed GRBL v1.1 status response */
 export interface GRBLStatus {
   state: GRBLState;
+  subState?: number;
   machineX: number;
   machineY: number;
   machineZ: number;
@@ -31,10 +53,12 @@ export interface GRBLStatus {
   workX?: number;
   workY?: number;
   workZ?: number;
-  pins?: string;  // Triggered pin states (X, Y, Z, P, D, H, R, S)
+  plannerBuffer?: number;
+  rxBuffer?: number;
+  pins?: string; // Triggered pin states (X, Y, Z, P, D, H, R, S)
 }
 
-/** GRBL error codes */
+/** GRBL error object */
 export interface GRBLError {
   code: string;
   grblErrorCode?: string;
@@ -44,26 +68,31 @@ export interface GRBLError {
   message: string;
 }
 
-/** Machine limits for iDraw 2.0 */
+/**
+ * Empirically verified machine limits for iDraw 2.0 (see PLOTTER_COORDINATE_SYSTEM.md).
+ * Origin (0, 0) is back-left after $H homing; +X goes right, -Y goes toward front/user.
+ * Y is NEVER positive!
+ */
 export const MACHINE_LIMITS = {
-  MAX_X_MM: 297.0,    // A3 width (GRBL $130)
-  MAX_Y_MM: 420.0,    // A3 height (GRBL $131)
-  MIN_Y_MM: -420.0,   // Front edge (negative Y toward front)
+  MIN_X_MM: -7.0,    // A3 left edge extends 7mm left of home (0,0)
+  MAX_X_MM: 290.0,   // Paper top-right edge (safe right limit)
+  MIN_Y_MM: -420.0,  // Front edge (negative Y toward user)
+  MAX_Y_MM: 0.0,     // Back edge (Y=0 at home; never positive!)
   MAX_Z_MM: 10.0,
 } as const;
 
-/** Pen heights (Z-axis positions in mm) */
+/** Pen heights (Z-axis positions in mm for DrawCore) */
 export const PEN_HEIGHTS = {
-  UP: 0.0,     // Z position for pen up
-  DOWN: 5.0,   // Z position for pen down (DrawCore: higher Z = pen down)
+  UP: 0.0,    // Z position for pen up
+  DOWN: 5.0,  // Z position for pen down (DrawCore: higher Z = pen down)
 } as const;
 
 /** Speed limits (mm/min) */
 export const SPEED_LIMITS = {
-  MAX_FEED_RATE: 2500.0,
+  MAX_FEED_RATE: 4000.0,
   MIN_FEED_RATE: 50.0,
-  DEFAULT_RAPID_SPEED: 2500.0,   // G00 moves (pen up travel)
-  DEFAULT_DRAW_SPEED: 2000.0,    // G01 moves (pen down drawing)
+  DEFAULT_RAPID_SPEED: 2500.0,  // Pen up travel
+  DEFAULT_DRAW_SPEED: 2500.0,   // Pen down drawing
 } as const;
 
 /** Steps per mm for iDraw 2.0 (from GRBL $100/$101) */
@@ -72,11 +101,11 @@ export const STEPS_PER_MM = 80;
 /** Plot command types */
 export type PlotCommandType = 'move' | 'line' | 'pen_up' | 'pen_down';
 
-/** A single plot command */
+/** A single plot command in SVG coordinates (mm, origin top-left, +X right, +Y down) */
 export interface PlotCommand {
   type: PlotCommandType;
-  x?: number;  // mm
-  y?: number;  // mm
+  x?: number; // mm
+  y?: number; // mm
 }
 
 /** Plot execution state */
@@ -99,16 +128,27 @@ export interface PlotProgress {
   errorCode?: string;
 }
 
+/** Result of pre-plot bounds validation */
+export interface PlotBoundsValidation {
+  valid: boolean;
+  outOfBoundsCount: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  warnings: string[];
+}
+
 /** Paper size configurations */
 export interface PaperConfig {
   name: string;
-  width: number;   // mm
-  height: number;  // mm
-  topRightX: number;   // Machine X at paper top-right
-  topRightY: number;   // Machine Y at paper top-right
+  width: number;     // mm
+  height: number;    // mm
+  topRightX: number; // Machine X at paper top-right
+  topRightY: number; // Machine Y at paper top-right
 }
 
-/** Predefined paper configurations */
+/** Predefined paper configurations (paper placed flush back-right against (290, 0)) */
 export const PAPER_CONFIGS: Record<string, PaperConfig> = {
   A4: {
     name: 'A4',

@@ -40,3 +40,7 @@ BUILD_FIXES.md
 CODE_SIGNING.md
 IMAGE_FORMAT_HANDLING.md
 PACKAGING.md
+
+# Local personal/custom single-line stroke fonts & webfonts (never committed)
+frontend/src/lib/fonts/local/
+frontend/public/fonts/local/

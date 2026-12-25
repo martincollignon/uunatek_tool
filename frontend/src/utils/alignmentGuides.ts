@@ -1,4 +1,6 @@
 import { Canvas, FabricObject, Line } from 'fabric';
+import { isSystemOverlayObject } from '../stores/historyStore';
+import { useAlignmentGuidesStore } from '../stores/alignmentGuidesStore';
 
 export interface AlignmentGuide {
   type: 'vertical' | 'horizontal';
@@ -30,8 +32,9 @@ export interface SnapResult {
   newSnapState: SnapState;
 }
 
-const SNAP_THRESHOLD = 8; // pixels - increased for smoother snapping
-const SNAP_RELEASE_THRESHOLD = 12; // pixels - hysteresis to prevent rapid toggling
+function setGuideName(line: Line, name: string): void {
+  (line as unknown as { name?: string }).name = name;
+}
 
 /**
  * Get the position of a specific horizontal anchor point on an object
@@ -68,39 +71,55 @@ function getVerticalAnchorPosition(
 }
 
 /**
- * Calculate the left position to snap object to a guide using specific anchor
+ * Calculate the object's `left` coordinate needed to align its bounding box anchor to `guidePos`.
+ * Works accurately for any Fabric.js originX ('left', 'center', 'right') and rotation.
  */
-function calculateSnapLeft(
+function calculateSnapObjectLeft(
+  activeObject: FabricObject,
   guidePos: number,
-  objectBounds: { width: number },
+  objectBounds: { left: number; width: number },
   anchor: HorizontalAnchor
 ): number {
+  let desiredBoxLeft: number;
   switch (anchor) {
     case 'left':
-      return guidePos;
+      desiredBoxLeft = guidePos;
+      break;
     case 'center':
-      return guidePos - objectBounds.width / 2;
+      desiredBoxLeft = guidePos - objectBounds.width / 2;
+      break;
     case 'right':
-      return guidePos - objectBounds.width;
+      desiredBoxLeft = guidePos - objectBounds.width;
+      break;
   }
+  const deltaX = desiredBoxLeft - objectBounds.left;
+  return (activeObject.left ?? 0) + deltaX;
 }
 
 /**
- * Calculate the top position to snap object to a guide using specific anchor
+ * Calculate the object's `top` coordinate needed to align its bounding box anchor to `guidePos`.
+ * Works accurately for any Fabric.js originY ('top', 'center', 'bottom') and rotation.
  */
-function calculateSnapTop(
+function calculateSnapObjectTop(
+  activeObject: FabricObject,
   guidePos: number,
-  objectBounds: { height: number },
+  objectBounds: { top: number; height: number },
   anchor: VerticalAnchor
 ): number {
+  let desiredBoxTop: number;
   switch (anchor) {
     case 'top':
-      return guidePos;
+      desiredBoxTop = guidePos;
+      break;
     case 'center':
-      return guidePos - objectBounds.height / 2;
+      desiredBoxTop = guidePos - objectBounds.height / 2;
+      break;
     case 'bottom':
-      return guidePos - objectBounds.height;
+      desiredBoxTop = guidePos - objectBounds.height;
+      break;
   }
+  const deltaY = desiredBoxTop - objectBounds.top;
+  return (activeObject.top ?? 0) + deltaY;
 }
 
 /**
@@ -112,22 +131,44 @@ export function calculateAlignmentGuides(
   canvasWidth: number,
   canvasHeight: number,
   snapState: SnapState,
-  anchorMode?: AnchorMode
+  anchorMode?: AnchorMode,
+  snapThresholdOverride?: number
 ): SnapResult {
   const guides: AlignmentGuide[] = [];
   let snapLeft: number | undefined;
   let snapTop: number | undefined;
 
+  const snapThreshold =
+    snapThresholdOverride ?? useAlignmentGuidesStore.getState().snapThreshold ?? 5;
+  const snapReleaseThreshold = Math.max(snapThreshold + 4, Math.round(snapThreshold * 1.5));
+
   // Extract current snap state
-  let { isSnappedHorizontal, isSnappedVertical, currentVerticalSnapPos, currentHorizontalSnapPos } = snapState;
+  let {
+    isSnappedHorizontal,
+    isSnappedVertical,
+    currentVerticalSnapPos,
+    currentHorizontalSnapPos,
+  } = snapState;
 
   const objectBounds = activeObject.getBoundingRect();
   const objectCenterX = objectBounds.left + objectBounds.width / 2;
   const objectCenterY = objectBounds.top + objectBounds.height / 2;
 
   // Track closest snap point to avoid conflicts
-  let closestVerticalSnap: { distance: number; left: number; guidePos: number; label?: string } | null = null;
-  let closestHorizontalSnap: { distance: number; top: number; guidePos: number; label?: string } | null = null;
+  let closestVerticalSnap: {
+    distance: number;
+    left: number;
+    guidePos: number;
+    label?: string;
+    color: string;
+  } | null = null;
+  let closestHorizontalSnap: {
+    distance: number;
+    top: number;
+    guidePos: number;
+    label?: string;
+    color: string;
+  } | null = null;
 
   // Canvas guide positions
   const canvasThirdX = canvasWidth / 3;
@@ -147,47 +188,33 @@ export function calculateAlignmentGuides(
   ];
 
   // Use hysteresis: if already snapped, require larger distance to unsnap
-  const verticalThreshold = isSnappedVertical ? SNAP_RELEASE_THRESHOLD : SNAP_THRESHOLD;
+  const verticalThreshold = isSnappedVertical ? snapReleaseThreshold : snapThreshold;
 
   // Determine which horizontal anchor to use (default to center)
-  const horizontalAnchor = anchorMode?.horizontal || 'center';
+  const horizontalAnchor: HorizontalAnchor = anchorMode?.horizontal || 'center';
   const anchorX = getHorizontalAnchorPosition(objectBounds, horizontalAnchor);
 
   for (const check of verticalChecks) {
-    // If we're snapped to a specific guide, only check that guide with the release threshold
-    // This prevents competing with other nearby guides
-    if (isSnappedVertical && currentVerticalSnapPos !== undefined && currentVerticalSnapPos !== check.pos) {
-      continue; // Skip other guides when already snapped to a specific one
+    if (
+      isSnappedVertical &&
+      currentVerticalSnapPos !== undefined &&
+      currentVerticalSnapPos !== check.pos
+    ) {
+      continue;
     }
 
-    // Check ONLY the active anchor point (single check instead of 3)
     const anchorDist = Math.abs(anchorX - check.pos);
     if (anchorDist < verticalThreshold) {
       if (!closestVerticalSnap || anchorDist < closestVerticalSnap.distance) {
         closestVerticalSnap = {
           distance: anchorDist,
-          left: calculateSnapLeft(check.pos, objectBounds, horizontalAnchor),
+          left: calculateSnapObjectLeft(activeObject, check.pos, objectBounds, horizontalAnchor),
           guidePos: check.pos,
           label: check.label,
+          color: '#FF1744',
         };
       }
     }
-  }
-
-  // Apply closest vertical snap
-  if (closestVerticalSnap) {
-    snapLeft = closestVerticalSnap.left;
-    isSnappedVertical = true;
-    currentVerticalSnapPos = closestVerticalSnap.guidePos; // Remember which guide we're snapped to
-    guides.push({
-      type: 'vertical',
-      position: closestVerticalSnap.guidePos,
-      label: closestVerticalSnap.label,
-      color: '#FF1744',
-    });
-  } else {
-    isSnappedVertical = false;
-    currentVerticalSnapPos = undefined; // Clear when not snapped
   }
 
   // Horizontal alignment checks (for vertical movement)
@@ -199,126 +226,128 @@ export function calculateAlignmentGuides(
     { pos: canvasHeight, label: 'Bottom Edge' },
   ];
 
-  // Use hysteresis: if already snapped, require larger distance to unsnap
-  const horizontalThreshold = isSnappedHorizontal ? SNAP_RELEASE_THRESHOLD : SNAP_THRESHOLD;
-
-  // Determine which vertical anchor to use (default to center)
-  const verticalAnchor = anchorMode?.vertical || 'center';
+  const horizontalThreshold = isSnappedHorizontal ? snapReleaseThreshold : snapThreshold;
+  const verticalAnchor: VerticalAnchor = anchorMode?.vertical || 'center';
   const anchorY = getVerticalAnchorPosition(objectBounds, verticalAnchor);
 
   for (const check of horizontalChecks) {
-    // If we're snapped to a specific guide, only check that guide with the release threshold
-    // This prevents competing with other nearby guides
-    if (isSnappedHorizontal && currentHorizontalSnapPos !== undefined && currentHorizontalSnapPos !== check.pos) {
-      continue; // Skip other guides when already snapped to a specific one
+    if (
+      isSnappedHorizontal &&
+      currentHorizontalSnapPos !== undefined &&
+      currentHorizontalSnapPos !== check.pos
+    ) {
+      continue;
     }
 
-    // Check ONLY the active anchor point (single check instead of 3)
     const anchorDist = Math.abs(anchorY - check.pos);
     if (anchorDist < horizontalThreshold) {
       if (!closestHorizontalSnap || anchorDist < closestHorizontalSnap.distance) {
         closestHorizontalSnap = {
           distance: anchorDist,
-          top: calculateSnapTop(check.pos, objectBounds, verticalAnchor),
+          top: calculateSnapObjectTop(activeObject, check.pos, objectBounds, verticalAnchor),
           guidePos: check.pos,
           label: check.label,
+          color: '#FF1744',
         };
       }
     }
   }
 
-  // Apply closest horizontal snap
-  if (closestHorizontalSnap) {
-    snapTop = closestHorizontalSnap.top;
-    isSnappedHorizontal = true;
-    currentHorizontalSnapPos = closestHorizontalSnap.guidePos; // Remember which guide we're snapped to
-    guides.push({
-      type: 'horizontal',
-      position: closestHorizontalSnap.guidePos,
-      label: closestHorizontalSnap.label,
-      color: '#FF1744',
-    });
-  } else {
-    isSnappedHorizontal = false;
-    currentHorizontalSnapPos = undefined; // Clear when not snapped
-  }
-
-  // Check alignment with other objects (only if no canvas alignment found)
+  // Check alignment with other non-system objects
   canvas.getObjects().forEach((obj) => {
-    if (obj === activeObject || !obj.visible || obj.selectable === false) return;
+    if (
+      obj === activeObject ||
+      !obj.visible ||
+      obj.selectable === false ||
+      isSystemOverlayObject(obj)
+    ) {
+      return;
+    }
 
     const otherBounds = obj.getBoundingRect();
 
     if (anchorMode) {
-      // Use the active anchor against the same anchor on other objects
       const otherAnchorX = getHorizontalAnchorPosition(otherBounds, horizontalAnchor);
       const dist = Math.abs(anchorX - otherAnchorX);
 
-      if (dist < SNAP_THRESHOLD && (!closestVerticalSnap || dist < closestVerticalSnap.distance)) {
-        snapLeft = calculateSnapLeft(otherAnchorX, objectBounds, horizontalAnchor);
-        // Remove previous vertical guide
-        const idx = guides.findIndex((g) => g.type === 'vertical');
-        if (idx >= 0) guides.splice(idx, 1);
-        guides.push({
-          type: 'vertical',
-          position: otherAnchorX,
+      if (dist < snapThreshold && (!closestVerticalSnap || dist < closestVerticalSnap.distance)) {
+        closestVerticalSnap = {
+          distance: dist,
+          left: calculateSnapObjectLeft(activeObject, otherAnchorX, objectBounds, horizontalAnchor),
+          guidePos: otherAnchorX,
           color: '#00E676',
-        });
-        closestVerticalSnap = { distance: dist, left: snapLeft, guidePos: otherAnchorX };
+        };
       }
 
-      // Use the active vertical anchor against the same anchor on other objects
       const otherAnchorY = getVerticalAnchorPosition(otherBounds, verticalAnchor);
       const vdist = Math.abs(anchorY - otherAnchorY);
 
-      if (vdist < SNAP_THRESHOLD && (!closestHorizontalSnap || vdist < closestHorizontalSnap.distance)) {
-        snapTop = calculateSnapTop(otherAnchorY, objectBounds, verticalAnchor);
-        // Remove previous horizontal guide
-        const idx = guides.findIndex((g) => g.type === 'horizontal');
-        if (idx >= 0) guides.splice(idx, 1);
-        guides.push({
-          type: 'horizontal',
-          position: otherAnchorY,
+      if (vdist < snapThreshold && (!closestHorizontalSnap || vdist < closestHorizontalSnap.distance)) {
+        closestHorizontalSnap = {
+          distance: vdist,
+          top: calculateSnapObjectTop(activeObject, otherAnchorY, objectBounds, verticalAnchor),
+          guidePos: otherAnchorY,
           color: '#00E676',
-        });
-        closestHorizontalSnap = { distance: vdist, top: snapTop, guidePos: otherAnchorY };
+        };
       }
     } else {
-      // Fallback to center-only snapping for backward compatibility
+      // Fallback to center-to-center snapping while keeping snap tracking consistent
       const otherCenterX = otherBounds.left + otherBounds.width / 2;
       const otherCenterY = otherBounds.top + otherBounds.height / 2;
 
-      // Vertical alignment (center to center)
       const centerXDist = Math.abs(objectCenterX - otherCenterX);
-      if (centerXDist < SNAP_THRESHOLD) {
-        if (!closestVerticalSnap || centerXDist < closestVerticalSnap.distance) {
-          snapLeft = otherCenterX - objectBounds.width / 2;
-          const idx = guides.findIndex((g) => g.type === 'vertical');
-          if (idx >= 0) guides.splice(idx, 1);
-          guides.push({
-            type: 'vertical',
-            position: otherCenterX,
-            color: '#00E676',
-          });
-        }
+      if (centerXDist < snapThreshold && (!closestVerticalSnap || centerXDist < closestVerticalSnap.distance)) {
+        closestVerticalSnap = {
+          distance: centerXDist,
+          left: calculateSnapObjectLeft(activeObject, otherCenterX, objectBounds, 'center'),
+          guidePos: otherCenterX,
+          color: '#00E676',
+        };
       }
 
-      // Horizontal alignment (center to center)
       const centerYDist = Math.abs(objectCenterY - otherCenterY);
-      if (centerYDist < SNAP_THRESHOLD) {
-        if (!closestHorizontalSnap || centerYDist < closestHorizontalSnap.distance) {
-          snapTop = otherCenterY - objectBounds.height / 2;
-          const idx = guides.findIndex((g) => g.type === 'horizontal');
-          if (idx >= 0) guides.splice(idx, 1);
-          guides.push({
-            type: 'horizontal',
-            position: otherCenterY,
-            color: '#00E676',
-          });
-        }
+      if (centerYDist < snapThreshold && (!closestHorizontalSnap || centerYDist < closestHorizontalSnap.distance)) {
+        closestHorizontalSnap = {
+          distance: centerYDist,
+          top: calculateSnapObjectTop(activeObject, otherCenterY, objectBounds, 'center'),
+          guidePos: otherCenterY,
+          color: '#00E676',
+        };
       }
     }
   });
+
+  // Finalize vertical snap state & guide consistently
+  if (closestVerticalSnap) {
+    snapLeft = closestVerticalSnap.left;
+    isSnappedVertical = true;
+    currentVerticalSnapPos = closestVerticalSnap.guidePos;
+    guides.push({
+      type: 'vertical',
+      position: closestVerticalSnap.guidePos,
+      label: closestVerticalSnap.label,
+      color: closestVerticalSnap.color,
+    });
+  } else {
+    isSnappedVertical = false;
+    currentVerticalSnapPos = undefined;
+  }
+
+  // Finalize horizontal snap state & guide consistently
+  if (closestHorizontalSnap) {
+    snapTop = closestHorizontalSnap.top;
+    isSnappedHorizontal = true;
+    currentHorizontalSnapPos = closestHorizontalSnap.guidePos;
+    guides.push({
+      type: 'horizontal',
+      position: closestHorizontalSnap.guidePos,
+      label: closestHorizontalSnap.label,
+      color: closestHorizontalSnap.color,
+    });
+  } else {
+    isSnappedHorizontal = false;
+    currentHorizontalSnapPos = undefined;
+  }
 
   return {
     snapLeft,
@@ -329,12 +358,12 @@ export function calculateAlignmentGuides(
       isSnappedVertical,
       currentVerticalSnapPos,
       currentHorizontalSnapPos,
-    }
+    },
   };
 }
 
 /**
- * Draw alignment guides on the canvas
+ * Draw alignment guides on the canvas (marked excludeFromExport so they are never saved or plotted)
  */
 export function drawAlignmentGuides(
   canvas: Canvas,
@@ -342,38 +371,38 @@ export function drawAlignmentGuides(
   canvasWidth: number,
   canvasHeight: number
 ) {
+  const prevRenderOnAddRemove = canvas.renderOnAddRemove;
+  canvas.renderOnAddRemove = false;
+
   // Remove existing guide lines
-  const existingGuides = canvas.getObjects().filter((obj) => (obj as any).name === 'alignmentGuide');
+  const existingGuides = canvas
+    .getObjects()
+    .filter((obj) => (obj as unknown as { name?: string }).name === 'alignmentGuide');
   existingGuides.forEach((guide) => canvas.remove(guide));
 
   // Draw new guides
   guides.forEach((guide) => {
-    let line: Line;
+    const coords: [number, number, number, number] =
+      guide.type === 'vertical'
+        ? [guide.position, 0, guide.position, canvasHeight]
+        : [0, guide.position, canvasWidth, guide.position];
 
-    if (guide.type === 'vertical') {
-      line = new Line([guide.position, 0, guide.position, canvasHeight], {
-        stroke: guide.color || '#FF1744',
-        strokeWidth: 1,
-        strokeDashArray: guide.dash || [5, 5],
-        selectable: false,
-        evented: false,
-        name: 'alignmentGuide',
-      });
-    } else {
-      line = new Line([0, guide.position, canvasWidth, guide.position], {
-        stroke: guide.color || '#FF1744',
-        strokeWidth: 1,
-        strokeDashArray: guide.dash || [5, 5],
-        selectable: false,
-        evented: false,
-        name: 'alignmentGuide',
-      });
-    }
+    const line = new Line(coords, {
+      stroke: guide.color || '#FF1744',
+      strokeWidth: 1,
+      strokeDashArray: guide.dash || [5, 5],
+      selectable: false,
+      evented: false,
+      hasControls: false,
+      hasBorders: false,
+      excludeFromExport: true,
+    });
+    setGuideName(line, 'alignmentGuide');
 
     canvas.add(line);
-    canvas.sendObjectToBack(line);
   });
 
+  canvas.renderOnAddRemove = prevRenderOnAddRemove;
   canvas.requestRenderAll();
 }
 
@@ -381,13 +410,20 @@ export function drawAlignmentGuides(
  * Clear all alignment guides from the canvas
  */
 export function clearAlignmentGuides(canvas: Canvas) {
-  const guides = canvas.getObjects().filter((obj) => (obj as any).name === 'alignmentGuide');
+  const guides = canvas
+    .getObjects()
+    .filter((obj) => (obj as unknown as { name?: string }).name === 'alignmentGuide');
+  if (guides.length === 0) return;
+
+  const prevRenderOnAddRemove = canvas.renderOnAddRemove;
+  canvas.renderOnAddRemove = false;
   guides.forEach((guide) => canvas.remove(guide));
+  canvas.renderOnAddRemove = prevRenderOnAddRemove;
   canvas.requestRenderAll();
 }
 
 /**
- * Draw static guide lines (always visible)
+ * Draw static guide lines (always visible, marked excludeFromExport so they are never saved or plotted)
  */
 export function drawStaticGuides(
   canvas: Canvas,
@@ -401,13 +437,17 @@ export function drawStaticGuides(
 ) {
   const { showCenter = true, showThirds = true, showHalves = false } = options;
 
+  const prevRenderOnAddRemove = canvas.renderOnAddRemove;
+  canvas.renderOnAddRemove = false;
+
   // Remove existing static guides
-  const existingStaticGuides = canvas.getObjects().filter((obj) => (obj as any).name === 'staticGuide');
+  const existingStaticGuides = canvas
+    .getObjects()
+    .filter((obj) => (obj as unknown as { name?: string }).name === 'staticGuide');
   existingStaticGuides.forEach((guide) => canvas.remove(guide));
 
   const guides: AlignmentGuide[] = [];
 
-  // Center guides
   if (showCenter) {
     guides.push(
       { type: 'vertical', position: canvasWidth / 2, color: '#2196F3', dash: [10, 5] },
@@ -415,7 +455,6 @@ export function drawStaticGuides(
     );
   }
 
-  // Third guides
   if (showThirds) {
     guides.push(
       { type: 'vertical', position: canvasWidth / 3, color: '#9E9E9E', dash: [5, 5] },
@@ -425,7 +464,6 @@ export function drawStaticGuides(
     );
   }
 
-  // Half guides (in addition to center)
   if (showHalves) {
     guides.push(
       { type: 'vertical', position: canvasWidth / 4, color: '#BDBDBD', dash: [3, 3] },
@@ -435,35 +473,39 @@ export function drawStaticGuides(
     );
   }
 
-  // Draw static guides
   guides.forEach((guide) => {
-    let line: Line;
+    const coords: [number, number, number, number] =
+      guide.type === 'vertical'
+        ? [guide.position, 0, guide.position, canvasHeight]
+        : [0, guide.position, canvasWidth, guide.position];
 
-    if (guide.type === 'vertical') {
-      line = new Line([guide.position, 0, guide.position, canvasHeight], {
-        stroke: guide.color || '#9E9E9E',
-        strokeWidth: 1,
-        strokeDashArray: guide.dash || [5, 5],
-        selectable: false,
-        evented: false,
-        name: 'staticGuide',
-        opacity: 0.4,
-      });
-    } else {
-      line = new Line([0, guide.position, canvasWidth, guide.position], {
-        stroke: guide.color || '#9E9E9E',
-        strokeWidth: 1,
-        strokeDashArray: guide.dash || [5, 5],
-        selectable: false,
-        evented: false,
-        name: 'staticGuide',
-        opacity: 0.4,
-      });
-    }
+    const line = new Line(coords, {
+      stroke: guide.color || '#9E9E9E',
+      strokeWidth: 1,
+      strokeDashArray: guide.dash || [5, 5],
+      selectable: false,
+      evented: false,
+      hasControls: false,
+      hasBorders: false,
+      excludeFromExport: true,
+      opacity: 0.4,
+    });
+    setGuideName(line, 'staticGuide');
 
     canvas.add(line);
     canvas.sendObjectToBack(line);
   });
 
+  // Keep canvas boundaries at the very back beneath static guides
+  const safety = canvas
+    .getObjects()
+    .find((obj) => (obj as unknown as { name?: string }).name === 'safety-boundary');
+  const boundary = canvas
+    .getObjects()
+    .find((obj) => (obj as unknown as { name?: string }).name === 'canvas-boundary');
+  if (safety) canvas.sendObjectToBack(safety);
+  if (boundary) canvas.sendObjectToBack(boundary);
+
+  canvas.renderOnAddRemove = prevRenderOnAddRemove;
   canvas.requestRenderAll();
 }

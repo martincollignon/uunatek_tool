@@ -30,6 +30,10 @@ interface CircleFillOptions {
  */
 export function createHorizontalLinesFill(options: ShapeFillOptions): Line[] {
   const { width, height, spacingMm = 2, strokeWidth = 1, stroke = '#000000' } = options;
+  if (!Number.isFinite(spacingMm) || spacingMm <= 0 || width <= 0 || height <= 0) {
+    return [];
+  }
+
   const spacing = spacingMm * SCALE;
   const lines: Line[] = [];
 
@@ -50,6 +54,10 @@ export function createHorizontalLinesFill(options: ShapeFillOptions): Line[] {
  */
 export function createVerticalLinesFill(options: ShapeFillOptions): Line[] {
   const { width, height, spacingMm = 2, strokeWidth = 1, stroke = '#000000' } = options;
+  if (!Number.isFinite(spacingMm) || spacingMm <= 0 || width <= 0 || height <= 0) {
+    return [];
+  }
+
   const spacing = spacingMm * SCALE;
   const lines: Line[] = [];
 
@@ -66,22 +74,27 @@ export function createVerticalLinesFill(options: ShapeFillOptions): Line[] {
 }
 
 /**
- * Create diagonal line fill for a rectangle
+ * Create diagonal line fill for a rectangle (exact 45° lines clipped to rectangle bounds)
  */
 export function createDiagonalLinesFill(options: ShapeFillOptions): Line[] {
   const { width, height, spacingMm = 2, strokeWidth = 1, stroke = '#000000' } = options;
-  const spacing = spacingMm * SCALE;
-  const lines: Line[] = [];
-  const diagonal = Math.sqrt(width * width + height * height);
+  if (!Number.isFinite(spacingMm) || spacingMm <= 0 || width <= 0 || height <= 0) {
+    return [];
+  }
 
-  // Diagonal lines from top-left to bottom-right
-  for (let offset = -diagonal; offset < diagonal; offset += spacing) {
+  // Perpendicular spacing between 45° lines y = x - offset requires offset step = spacing * sqrt(2)
+  const step = spacingMm * SCALE * Math.SQRT2;
+  const lines: Line[] = [];
+
+  // Line equation: y = x - offset, for offset in (-height, width)
+  for (let offset = -height + step; offset < width; offset += step) {
     const x1 = Math.max(0, offset);
     const y1 = Math.max(0, -offset);
-    const x2 = Math.min(width, offset + diagonal);
-    const y2 = Math.min(height, -offset + diagonal);
+    const tMax = Math.min(width - x1, height - y1);
+    const x2 = x1 + tMax;
+    const y2 = y1 + tMax;
 
-    if (x2 > x1 && y2 > y1) {
+    if (tMax > 0) {
       lines.push(new Line([x1, y1, x2, y2], {
         stroke,
         strokeWidth,
@@ -108,6 +121,10 @@ export function createCrossHatchFill(options: ShapeFillOptions): Line[] {
  */
 export function createDotsFill(options: ShapeFillOptions): FabricCircle[] {
   const { width, height, spacingMm = 3, strokeWidth = 1, stroke = '#000000' } = options;
+  if (!Number.isFinite(spacingMm) || spacingMm <= 0 || width <= 0 || height <= 0) {
+    return [];
+  }
+
   const spacing = spacingMm * SCALE;
   const dotRadius = 0.5 * SCALE;
   const dots: FabricCircle[] = [];
@@ -137,6 +154,10 @@ export function createDotsFill(options: ShapeFillOptions): FabricCircle[] {
  */
 export function createCircleHorizontalLinesFill(options: CircleFillOptions): Line[] {
   const { radius, spacingMm = 2, strokeWidth = 1, stroke = '#000000' } = options;
+  if (!Number.isFinite(spacingMm) || spacingMm <= 0 || radius <= 0) {
+    return [];
+  }
+
   const spacing = spacingMm * SCALE;
   const lines: Line[] = [];
 
@@ -161,6 +182,10 @@ export function createCircleHorizontalLinesFill(options: CircleFillOptions): Lin
  */
 export function createCircleVerticalLinesFill(options: CircleFillOptions): Line[] {
   const { radius, spacingMm = 2, strokeWidth = 1, stroke = '#000000' } = options;
+  if (!Number.isFinite(spacingMm) || spacingMm <= 0 || radius <= 0) {
+    return [];
+  }
+
   const spacing = spacingMm * SCALE;
   const lines: Line[] = [];
 
@@ -169,6 +194,39 @@ export function createCircleVerticalLinesFill(options: CircleFillOptions): Line[
     const chordHalfHeight = Math.sqrt(radius * radius - x * x);
     if (chordHalfHeight > 0) {
       lines.push(new Line([x, -chordHalfHeight, x, chordHalfHeight], {
+        stroke,
+        strokeWidth,
+        selectable: false,
+        evented: false,
+      }));
+    }
+  }
+
+  return lines;
+}
+
+/**
+ * Create diagonal (45°) line fill for a circle
+ */
+export function createCircleDiagonalLinesFill(options: CircleFillOptions): Line[] {
+  const { radius, spacingMm = 2, strokeWidth = 1, stroke = '#000000' } = options;
+  if (!Number.isFinite(spacingMm) || spacingMm <= 0 || radius <= 0) {
+    return [];
+  }
+
+  const spacing = spacingMm * SCALE;
+  const lines: Line[] = [];
+
+  // Step perpendicular distance d from circle center along unit normal (-1/√2, 1/√2)
+  for (let d = -radius + spacing; d < radius; d += spacing) {
+    const halfChord = Math.sqrt(radius * radius - d * d);
+    if (halfChord > 0) {
+      const x1 = (-d - halfChord) * Math.SQRT1_2;
+      const y1 = (d - halfChord) * Math.SQRT1_2;
+      const x2 = (-d + halfChord) * Math.SQRT1_2;
+      const y2 = (d + halfChord) * Math.SQRT1_2;
+
+      lines.push(new Line([x1, y1, x2, y2], {
         stroke,
         strokeWidth,
         selectable: false,
@@ -194,6 +252,10 @@ export function createCircleCrossHatchFill(options: CircleFillOptions): Line[] {
  */
 export function createCircleDotsFill(options: CircleFillOptions): FabricCircle[] {
   const { radius, spacingMm = 3, strokeWidth = 1, stroke = '#000000' } = options;
+  if (!Number.isFinite(spacingMm) || spacingMm <= 0 || radius <= 0) {
+    return [];
+  }
+
   const spacing = spacingMm * SCALE;
   const dotRadius = 0.5 * SCALE;
   const dots: FabricCircle[] = [];

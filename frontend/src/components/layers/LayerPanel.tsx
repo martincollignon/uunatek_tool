@@ -1,6 +1,9 @@
-import { useEffect, useState, useRef } from 'react';
-import { ChevronUp, ChevronDown, Eye, EyeOff, Search, ChevronRight, GripVertical, FolderOpen, Folder, Lock, Unlock } from 'lucide-react';
+import { useEffect, useState, useRef, useCallback } from 'react';
+import { ChevronUp, ChevronDown, Eye, EyeOff, Search, GripVertical, Lock, Unlock } from 'lucide-react';
 import type { Canvas, FabricObject } from 'fabric';
+import { useHistoryStore, isSystemOverlayObject } from '../../stores/historyStore';
+import { useCanvasStore } from '../../stores/canvasStore';
+import { getMinUserObjectIndex } from '../../hooks/useKeyboardShortcuts';
 
 interface Props {
   canvas: Canvas | null;
@@ -10,175 +13,217 @@ interface Props {
   onSendToBack: () => void;
 }
 
-interface LayerGroup {
-  id: string;
-  name: string;
-  expanded: boolean;
-  objects: FabricObject[];
+// Stable per-object React keys that survive reordering and search filtering
+const objectIds = new WeakMap<FabricObject, string>();
+let nextObjectId = 1;
+
+function getStableObjectKey(obj: FabricObject): string {
+  let id = objectIds.get(obj);
+  if (!id) {
+    id = `layer-${nextObjectId++}`;
+    objectIds.set(obj, id);
+  }
+  return id;
 }
 
-export function LayerPanel({ canvas, selectedObject, onSelect, onBringToFront, onSendToBack }: Props) {
+export function LayerPanel({
+  canvas,
+  selectedObject,
+  onSelect,
+  onBringToFront,
+  onSendToBack,
+}: Props) {
   const [objects, setObjects] = useState<FabricObject[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
-  const [editingIndex, setEditingIndex] = useState<number | null>(null);
+  const [editingObject, setEditingObject] = useState<FabricObject | null>(null);
   const [editingName, setEditingName] = useState('');
-  const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
-  const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
-  const [groups, setGroups] = useState<LayerGroup[]>([]);
+  const [draggedObject, setDraggedObject] = useState<FabricObject | null>(null);
+  const [dragOverObject, setDragOverObject] = useState<FabricObject | null>(null);
   const editInputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    if (!canvas) return;
-
-    const updateObjects = () => {
-      const objs = canvas.getObjects();
-      // Filter out guide elements from layer list (but keep them visible on canvas)
-      const filteredObjs = objs.filter(obj => {
-        const name = (obj as any).name;
-        return name !== 'canvas-boundary' &&
-               name !== 'safety-boundary' &&
-               name !== 'alignmentGuide' &&
-               name !== 'staticGuide';
-      });
-      setObjects([...filteredObjs].reverse()); // Reverse so top layer is first
-    };
-
-    updateObjects();
-
-    canvas.on('object:added', updateObjects);
-    canvas.on('object:removed', updateObjects);
-    canvas.on('object:modified', updateObjects);
-
-    return () => {
-      canvas.off('object:added', updateObjects);
-      canvas.off('object:removed', updateObjects);
-      canvas.off('object:modified', updateObjects);
-    };
+  const refreshObjects = useCallback(() => {
+    if (!canvas) {
+      setObjects([]);
+      return;
+    }
+    const filteredObjs = canvas.getObjects().filter((obj) => !isSystemOverlayObject(obj));
+    // Reverse so top-most layer is listed first
+    setObjects([...filteredObjs].reverse());
   }, [canvas]);
 
   useEffect(() => {
-    if (editingIndex !== null && editInputRef.current) {
+    if (!canvas) {
+      setObjects([]);
+      return;
+    }
+
+    refreshObjects();
+
+    const handleCanvasEvent = (e?: { target?: FabricObject }) => {
+      if (e?.target && isSystemOverlayObject(e.target)) return;
+      refreshObjects();
+    };
+
+    const handleWindowRefresh = (event: Event) => {
+      const detail = (event as CustomEvent<{ canvas?: Canvas }>).detail;
+      if (detail?.canvas === canvas) {
+        refreshObjects();
+      }
+    };
+
+    canvas.on('object:added', handleCanvasEvent);
+    canvas.on('object:removed', handleCanvasEvent);
+    canvas.on('object:modified', handleCanvasEvent);
+    canvas.on('text:changed', refreshObjects);
+    window.addEventListener('canvas:history-restored', handleWindowRefresh);
+    window.addEventListener('canvas:loaded', handleWindowRefresh);
+
+    return () => {
+      canvas.off('object:added', handleCanvasEvent);
+      canvas.off('object:removed', handleCanvasEvent);
+      canvas.off('object:modified', handleCanvasEvent);
+      canvas.off('text:changed', refreshObjects);
+      window.removeEventListener('canvas:history-restored', handleWindowRefresh);
+      window.removeEventListener('canvas:loaded', handleWindowRefresh);
+    };
+  }, [canvas, refreshObjects]);
+
+  useEffect(() => {
+    if (editingObject && editInputRef.current) {
       editInputRef.current.focus();
       editInputRef.current.select();
     }
-  }, [editingIndex]);
+  }, [editingObject]);
 
-  const getObjectLabel = (obj: FabricObject, index: number): string => {
-    // Check for custom name
-    const customName = (obj as any).layerName;
-    if (customName) return customName;
+  const getObjectLabel = (obj: FabricObject): string => {
+    const meta = obj as unknown as Record<string, unknown>;
+    if (typeof meta.layerName === 'string' && meta.layerName.trim()) {
+      return meta.layerName;
+    }
+    if (typeof meta.name === 'string' && meta.name.trim()) {
+      return meta.name;
+    }
 
+    const index = objects.indexOf(obj);
+    const layerNum = index >= 0 ? objects.length - index : 1;
     const type = obj.type || 'Object';
+
     if (type === 'i-text' || type === 'text' || type === 'textbox') {
-      const text = (obj as unknown as { text: string }).text || '';
-      return text.substring(0, 20) + (text.length > 20 ? '...' : '');
+      const text = (obj as unknown as { text?: string }).text || '';
+      const firstLine = text.split('\n')[0] || 'Text';
+      return firstLine.length > 22 ? `${firstLine.substring(0, 22)}...` : firstLine;
     }
     if (type === 'image') {
-      return `Image ${objects.length - index}`;
+      return `Image ${layerNum}`;
     }
-    // Check for pattern type
-    const patternType = (obj as any).fillPatternType;
-    if (patternType) {
-      return `Pattern: ${patternType}`;
+    if (typeof meta.fillPatternType === 'string' && meta.fillPatternType) {
+      return `Pattern: ${meta.fillPatternType}`;
     }
-    return `${type} ${objects.length - index}`;
+    if (typeof meta.shapeFillType === 'string' && meta.shapeFillType) {
+      return `${String(meta.shapeType || 'Shape')} (${meta.shapeFillType})`;
+    }
+    return `${type} ${layerNum}`;
+  };
+
+  const commitCanvasMutation = () => {
+    if (!canvas) return;
+    canvas.requestRenderAll();
+    useCanvasStore.getState().setDirty(true);
+    useHistoryStore.getState().saveState(canvas);
+    refreshObjects();
   };
 
   const toggleVisibility = (obj: FabricObject, e: React.MouseEvent) => {
     e.stopPropagation();
     if (!canvas) return;
-    obj.set('visible', !obj.visible);
-    canvas.requestRenderAll();
-    setObjects([...objects]); // Force re-render
+    obj.set('visible', obj.visible === false);
+    commitCanvasMutation();
   };
 
   const toggleLock = (obj: FabricObject, e: React.MouseEvent) => {
     e.stopPropagation();
     if (!canvas) return;
-    const isLocked = obj.selectable === false;
+    const isCurrentlyLocked = obj.selectable === false;
+    const nextLocked = !isCurrentlyLocked;
+
     obj.set({
-      selectable: !isLocked,
-      evented: !isLocked,
+      selectable: !nextLocked,
+      evented: !nextLocked,
     });
-    if (isLocked && canvas.getActiveObject() === obj) {
+
+    if (nextLocked && canvas.getActiveObject() === obj) {
       canvas.discardActiveObject();
+      onSelect(null);
     }
-    canvas.requestRenderAll();
-    setObjects([...objects]); // Force re-render
+
+    commitCanvasMutation();
   };
 
-  const handleDoubleClick = (obj: FabricObject, index: number) => {
-    setEditingIndex(index);
-    setEditingName(getObjectLabel(obj, index));
+  const handleDoubleClick = (obj: FabricObject) => {
+    setEditingObject(obj);
+    setEditingName(getObjectLabel(obj));
   };
 
   const handleRename = (obj: FabricObject) => {
     if (!canvas || editingName.trim() === '') {
-      setEditingIndex(null);
+      setEditingObject(null);
       return;
     }
-    (obj as any).layerName = editingName.trim();
-    setEditingIndex(null);
-    setObjects([...objects]); // Force re-render
-    canvas.requestRenderAll();
+    (obj as unknown as { layerName?: string }).layerName = editingName.trim();
+    setEditingObject(null);
+    commitCanvasMutation();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent, obj: FabricObject) => {
     if (e.key === 'Enter') {
       handleRename(obj);
     } else if (e.key === 'Escape') {
-      setEditingIndex(null);
+      setEditingObject(null);
     }
   };
 
-  const handleDragStart = (index: number) => {
-    setDraggedIndex(index);
-  };
-
-  const handleDragOver = (e: React.DragEvent, index: number) => {
+  const handleDrop = (e: React.DragEvent, targetObj: FabricObject) => {
     e.preventDefault();
-    setDragOverIndex(index);
-  };
-
-  const handleDrop = (e: React.DragEvent, targetIndex: number) => {
-    e.preventDefault();
-    if (!canvas || draggedIndex === null || draggedIndex === targetIndex) {
-      setDraggedIndex(null);
-      setDragOverIndex(null);
+    if (!canvas || !draggedObject || draggedObject === targetObj) {
+      setDraggedObject(null);
+      setDragOverObject(null);
       return;
     }
 
-    // Reorder objects in canvas
     const allObjs = canvas.getObjects();
-    const draggedObj = objects[draggedIndex];
-    const targetObj = objects[targetIndex];
-    const targetCanvasIndex = allObjs.indexOf(targetObj);
+    const minUserIdx = getMinUserObjectIndex(canvas);
+    const rawTargetIdx = allObjs.indexOf(targetObj);
 
-    // Move object to new position
-    canvas.remove(draggedObj);
-    canvas.insertAt(targetCanvasIndex, draggedObj);
-    canvas.requestRenderAll();
+    if (rawTargetIdx !== -1) {
+      const clampedIdx = Math.max(minUserIdx, rawTargetIdx);
+      canvas.moveObjectTo(draggedObject, clampedIdx);
+      commitCanvasMutation();
+    }
 
-    setDraggedIndex(null);
-    setDragOverIndex(null);
+    setDraggedObject(null);
+    setDragOverObject(null);
   };
 
-  const toggleGroup = (groupId: string) => {
-    setGroups(groups.map(g =>
-      g.id === groupId ? { ...g, expanded: !g.expanded } : g
-    ));
+  const handleBringToFrontClick = () => {
+    onBringToFront();
+    refreshObjects();
+  };
+
+  const handleSendToBackClick = () => {
+    onSendToBack();
+    refreshObjects();
   };
 
   // Filter objects by search query
-  const filteredObjects = objects.filter((obj, index) => {
-    const label = getObjectLabel(obj, index).toLowerCase();
-    return label.includes(searchQuery.toLowerCase());
+  const filteredObjects = objects.filter((obj) => {
+    if (!searchQuery.trim()) return true;
+    return getObjectLabel(obj).toLowerCase().includes(searchQuery.toLowerCase());
   });
 
   if (objects.length === 0) {
     return (
       <p style={{ color: 'var(--color-text-secondary)', fontSize: '0.875rem' }}>
-        No objects on canvas. Add text or images to get started.
+        No objects on canvas. Write a letter or add text, shapes, or images to get started.
       </p>
     );
   }
@@ -188,17 +233,21 @@ export function LayerPanel({ canvas, selectedObject, onSelect, onBringToFront, o
       {/* Search bar */}
       <div className="form-group" style={{ marginBottom: 12 }}>
         <div style={{ position: 'relative' }}>
-          <Search size={14} style={{
-            position: 'absolute',
-            left: 10,
-            top: '50%',
-            transform: 'translateY(-50%)',
-            color: 'var(--color-text-secondary)'
-          }} />
+          <Search
+            size={14}
+            style={{
+              position: 'absolute',
+              left: 10,
+              top: '50%',
+              transform: 'translateY(-50%)',
+              color: 'var(--color-text-secondary)',
+            }}
+          />
           <input
             type="text"
             className="form-input"
             placeholder="Search layers..."
+            aria-label="Search layers"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             style={{ paddingLeft: 32 }}
@@ -209,18 +258,22 @@ export function LayerPanel({ canvas, selectedObject, onSelect, onBringToFront, o
       {/* Layer ordering controls */}
       <div className="flex gap-2" style={{ marginBottom: 12 }}>
         <button
+          type="button"
           className="btn btn-secondary btn-icon"
-          onClick={onBringToFront}
+          onClick={handleBringToFrontClick}
           disabled={!selectedObject}
           title="Bring to Front"
+          aria-label="Bring to Front"
         >
           <ChevronUp size={16} />
         </button>
         <button
+          type="button"
           className="btn btn-secondary btn-icon"
-          onClick={onSendToBack}
+          onClick={handleSendToBackClick}
           disabled={!selectedObject}
           title="Send to Back"
+          aria-label="Send to Back"
         >
           <ChevronDown size={16} />
         </button>
@@ -228,43 +281,61 @@ export function LayerPanel({ canvas, selectedObject, onSelect, onBringToFront, o
 
       {/* Layer list */}
       <div className="layer-list">
-        {filteredObjects.map((obj, index) => {
+        {filteredObjects.map((obj) => {
           const isLocked = obj.selectable === false;
+          const isVisible = obj.visible !== false;
+          const isEditing = editingObject === obj;
+          const label = getObjectLabel(obj);
+
           return (
             <div
-              key={index}
+              key={getStableObjectKey(obj)}
               className={`layer-item ${selectedObject === obj ? 'selected' : ''} ${
-                dragOverIndex === index ? 'drag-over' : ''
+                dragOverObject === obj ? 'drag-over' : ''
               }`}
-              draggable={editingIndex !== index && !isLocked}
-              onDragStart={() => handleDragStart(index)}
-              onDragOver={(e) => handleDragOver(e, index)}
-              onDrop={(e) => handleDrop(e, index)}
+              draggable={!isEditing && !isLocked}
+              onDragStart={() => setDraggedObject(obj)}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOverObject(obj);
+              }}
+              onDrop={(e) => handleDrop(e, obj)}
               onDragEnd={() => {
-                setDraggedIndex(null);
-                setDragOverIndex(null);
+                setDraggedObject(null);
+                setDragOverObject(null);
               }}
               onClick={() => !isLocked && onSelect(obj)}
-              onDoubleClick={() => !isLocked && handleDoubleClick(obj, index)}
+              onDoubleClick={() => !isLocked && handleDoubleClick(obj)}
               style={{
-                opacity: draggedIndex === index ? 0.5 : isLocked ? 0.6 : 1,
-                cursor: editingIndex === index ? 'text' : isLocked ? 'not-allowed' : 'grab'
+                opacity: draggedObject === obj ? 0.5 : isLocked ? 0.6 : 1,
+                cursor: isEditing ? 'text' : isLocked ? 'not-allowed' : 'grab',
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1 }}>
-                <GripVertical size={14} style={{ color: 'var(--color-text-secondary)', cursor: isLocked ? 'not-allowed' : 'grab' }} />
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, minWidth: 0 }}>
+                <GripVertical
+                  size={14}
+                  style={{
+                    color: 'var(--color-text-secondary)',
+                    cursor: isLocked ? 'not-allowed' : 'grab',
+                    flexShrink: 0,
+                  }}
+                />
                 <button
+                  type="button"
                   className="btn btn-icon"
                   onClick={(e) => toggleVisibility(obj, e)}
                   style={{ padding: 4 }}
+                  title={isVisible ? 'Hide layer' : 'Show layer'}
+                  aria-label={isVisible ? `Hide ${label}` : `Show ${label}`}
                 >
-                  {obj.visible !== false ? <Eye size={14} /> : <EyeOff size={14} />}
+                  {isVisible ? <Eye size={14} /> : <EyeOff size={14} />}
                 </button>
-                {editingIndex === index ? (
+                {isEditing ? (
                   <input
                     ref={editInputRef}
                     type="text"
                     className="form-input"
+                    aria-label="Rename layer"
                     value={editingName}
                     onChange={(e) => setEditingName(e.target.value)}
                     onBlur={() => handleRename(obj)}
@@ -273,19 +344,21 @@ export function LayerPanel({ canvas, selectedObject, onSelect, onBringToFront, o
                     style={{
                       padding: '4px 8px',
                       fontSize: '0.875rem',
-                      minWidth: 0
+                      minWidth: 0,
                     }}
                   />
                 ) : (
                   <span className="layer-name" title="Double-click to rename">
-                    {getObjectLabel(obj, index)}
+                    {label}
                   </span>
                 )}
                 <button
+                  type="button"
                   className="btn btn-icon"
                   onClick={(e) => toggleLock(obj, e)}
-                  style={{ padding: 4, marginLeft: 'auto' }}
-                  title={isLocked ? 'Unlock' : 'Lock'}
+                  style={{ padding: 4, marginLeft: 'auto', flexShrink: 0 }}
+                  title={isLocked ? 'Unlock layer' : 'Lock layer'}
+                  aria-label={isLocked ? `Unlock ${label}` : `Lock ${label}`}
                 >
                   {isLocked ? <Lock size={14} /> : <Unlock size={14} />}
                 </button>
@@ -296,55 +369,16 @@ export function LayerPanel({ canvas, selectedObject, onSelect, onBringToFront, o
       </div>
 
       {searchQuery && filteredObjects.length === 0 && (
-        <p style={{
-          color: 'var(--color-text-secondary)',
-          fontSize: '0.875rem',
-          textAlign: 'center',
-          marginTop: 16
-        }}>
-          No layers match "{searchQuery}"
+        <p
+          style={{
+            color: 'var(--color-text-secondary)',
+            fontSize: '0.875rem',
+            textAlign: 'center',
+            marginTop: 16,
+          }}
+        >
+          No layers match &quot;{searchQuery}&quot;
         </p>
-      )}
-
-      {/* Groups section (for future enhancement) */}
-      {groups.length > 0 && (
-        <div style={{ marginTop: 16 }}>
-          <h4 style={{ fontSize: '0.875rem', fontWeight: 600, marginBottom: 8 }}>
-            Groups
-          </h4>
-          {groups.map(group => (
-            <div key={group.id} style={{ marginBottom: 8 }}>
-              <div
-                className="layer-item"
-                onClick={() => toggleGroup(group.id)}
-                style={{ cursor: 'pointer' }}
-              >
-                {group.expanded ? <FolderOpen size={14} /> : <Folder size={14} />}
-                <span className="layer-name">{group.name}</span>
-                <ChevronRight
-                  size={14}
-                  style={{
-                    transform: group.expanded ? 'rotate(90deg)' : 'rotate(0deg)',
-                    transition: 'transform 0.2s'
-                  }}
-                />
-              </div>
-              {group.expanded && (
-                <div style={{ paddingLeft: 24 }}>
-                  {group.objects.map((obj, idx) => (
-                    <div
-                      key={idx}
-                      className={`layer-item ${selectedObject === obj ? 'selected' : ''}`}
-                      onClick={() => onSelect(obj)}
-                    >
-                      <span className="layer-name">{getObjectLabel(obj, idx)}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          ))}
-        </div>
       )}
     </div>
   );

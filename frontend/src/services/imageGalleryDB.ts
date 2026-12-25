@@ -5,29 +5,31 @@ const DB_NAME = 'zagreb-image-gallery';
 const DB_VERSION = 1;
 const STORE_NAME = 'images';
 
-let dbInstance: IDBPDatabase | null = null;
+let dbPromise: Promise<IDBPDatabase> | null = null;
 
 /**
- * Initialize and return the IndexedDB database instance
+ * Initialize and return the IndexedDB database instance.
+ * Caches the opening Promise to prevent concurrent initialization races.
  */
 export async function getDB(): Promise<IDBPDatabase> {
-  if (dbInstance) {
-    return dbInstance;
+  if (!dbPromise) {
+    dbPromise = openDB(DB_NAME, DB_VERSION, {
+      upgrade(db) {
+        // Create object store if it doesn't exist
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          const store = db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+
+          // Create index for sorting by date
+          store.createIndex('by-date', 'createdAt', { unique: false });
+        }
+      },
+    }).catch((error) => {
+      dbPromise = null;
+      throw error;
+    });
   }
 
-  dbInstance = await openDB(DB_NAME, DB_VERSION, {
-    upgrade(db) {
-      // Create object store if it doesn't exist
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        const store = db.createObjectStore(STORE_NAME, { keyPath: 'id' });
-
-        // Create index for sorting by date
-        store.createIndex('by-date', 'createdAt', { unique: false });
-      }
-    },
-  });
-
-  return dbInstance;
+  return dbPromise;
 }
 
 /**

@@ -1,4 +1,4 @@
-import { Loader2, AlertTriangle } from 'lucide-react';
+import { Loader2, AlertTriangle, OctagonAlert } from 'lucide-react';
 import type { PlotProgress as OldPlotProgressType } from '../../types';
 import type { PlotProgress as NewPlotProgressType } from '../../lib/plotter';
 import type { PlotterError, RecoveryAction } from '../../types/errors';
@@ -12,6 +12,7 @@ interface Props {
   error?: PlotterError | null;
   onRecoveryAction?: (action: RecoveryAction) => void;
   onReportProblem?: () => void;
+  onEmergencyStop?: () => void;
 }
 
 // Helper to normalize progress data from either format
@@ -27,23 +28,28 @@ function normalizeProgress(progress: PlotProgressUnion): {
 } | null {
   if (!progress) return null;
 
-  // Check if it's the new format (has 'state' field)
+  // New format (has 'state' field)
   if ('state' in progress) {
+    const rawPct = Number.isFinite(progress.percentage) ? progress.percentage : 0;
+    const clampedPct = Math.round(Math.max(0, Math.min(100, rawPct)));
     return {
       status: progress.state,
       currentCommand: progress.currentCommand,
       totalCommands: progress.totalCommands,
-      percentage: progress.percentage,
+      percentage: clampedPct,
       errorMessage: progress.errorMessage,
       errorCode: progress.errorCode,
     };
   }
 
-  // Old format (has 'status' field)
+  // Legacy format (has 'status' field)
   const oldProgress = progress as OldPlotProgressType;
-  const percentage = oldProgress.total_commands > 0
-    ? Math.round((oldProgress.current_command / oldProgress.total_commands) * 100)
-    : 0;
+  const percentage =
+    oldProgress.total_commands > 0
+      ? Math.round(
+          Math.max(0, Math.min(100, (oldProgress.current_command / oldProgress.total_commands) * 100))
+        )
+      : 0;
 
   return {
     status: oldProgress.status,
@@ -57,10 +63,16 @@ function normalizeProgress(progress: PlotProgressUnion): {
   };
 }
 
-export function PlotProgress({ progress, error, onRecoveryAction, onReportProblem }: Props) {
+export function PlotProgress({
+  progress,
+  error,
+  onRecoveryAction,
+  onReportProblem,
+  onEmergencyStop,
+}: Props) {
   const normalized = normalizeProgress(progress);
 
-  if (!normalized) {
+  if (!normalized && !error) {
     return (
       <div className="plot-progress">
         <p style={{ color: 'var(--color-text-secondary)' }}>No plot in progress</p>
@@ -77,70 +89,98 @@ export function PlotProgress({ progress, error, onRecoveryAction, onReportProble
 
   return (
     <div className="plot-progress">
-      <div className="progress-header">
-        <div className="flex items-center gap-2">
-          {normalized.status === 'plotting' && <Loader2 size={16} className="animate-spin" />}
-          {normalized.status === 'paused' && <AlertTriangle size={16} style={{ color: 'var(--color-warning)' }} />}
-          <span style={{ fontWeight: 500, textTransform: 'capitalize' }}>{normalized.status}</span>
-        </div>
-        <span style={{ fontWeight: 600 }}>{normalized.percentage}%</span>
-      </div>
-
-      <div className="progress-bar-container">
-        <div
-          className="progress-bar"
-          style={{
-            width: `${normalized.percentage}%`,
-            backgroundColor:
-              normalized.status === 'completed'
-                ? 'var(--color-success)'
-                : normalized.status === 'error'
-                  ? 'var(--color-error)'
-                  : normalized.status === 'paused'
-                    ? 'var(--color-warning)'
-                    : 'var(--color-primary)',
-          }}
-        />
-      </div>
-
-      <div className="progress-stats">
-        <div>
-          <span style={{ color: 'var(--color-text-secondary)' }}>Commands: </span>
-          <span>
-            {normalized.currentCommand} / {normalized.totalCommands}
-          </span>
-        </div>
-        {normalized.elapsedTime !== undefined && normalized.elapsedTime > 0 && (
-          <div>
-            <span style={{ color: 'var(--color-text-secondary)' }}>Elapsed: </span>
-            <span>{formatTime(normalized.elapsedTime)}</span>
+      {normalized && (
+        <>
+          <div className="progress-header">
+            <div className="flex items-center gap-2">
+              {normalized.status === 'plotting' && <Loader2 size={16} className="animate-spin" />}
+              {normalized.status === 'paused' && (
+                <AlertTriangle size={16} style={{ color: 'var(--color-warning)' }} />
+              )}
+              <span style={{ fontWeight: 500, textTransform: 'capitalize' }}>
+                {normalized.status}
+              </span>
+            </div>
+            <span style={{ fontWeight: 600 }}>{normalized.percentage}%</span>
           </div>
-        )}
-        {normalized.estimatedRemaining !== undefined && normalized.estimatedRemaining > 0 && normalized.status === 'plotting' && (
-          <div>
-            <span style={{ color: 'var(--color-text-secondary)' }}>Remaining: </span>
-            <span>{formatTime(normalized.estimatedRemaining)}</span>
-          </div>
-        )}
-      </div>
 
-      {/* Report Problem button - shown during plotting or paused state */}
-      {(normalized.status === 'plotting' || normalized.status === 'paused') && onReportProblem && (
-        <div style={{ marginTop: 12 }}>
-          <button
-            className="btn btn-secondary"
-            onClick={onReportProblem}
-            style={{ fontSize: '0.8125rem' }}
-          >
-            <AlertTriangle size={14} />
-            Report a Problem
-          </button>
-        </div>
+          <div className="progress-bar-container">
+            <div
+              className="progress-bar"
+              style={{
+                width: `${normalized.percentage}%`,
+                backgroundColor:
+                  normalized.status === 'completed'
+                    ? 'var(--color-success)'
+                    : normalized.status === 'error'
+                      ? 'var(--color-error)'
+                      : normalized.status === 'paused'
+                        ? 'var(--color-warning)'
+                        : 'var(--color-primary)',
+              }}
+            />
+          </div>
+
+          <div className="progress-stats">
+            <div>
+              <span style={{ color: 'var(--color-text-secondary)' }}>Commands: </span>
+              <span>
+                {normalized.currentCommand} / {normalized.totalCommands}
+              </span>
+            </div>
+            {normalized.elapsedTime !== undefined && normalized.elapsedTime > 0 && (
+              <div>
+                <span style={{ color: 'var(--color-text-secondary)' }}>Elapsed: </span>
+                <span>{formatTime(normalized.elapsedTime)}</span>
+              </div>
+            )}
+            {normalized.estimatedRemaining !== undefined &&
+              normalized.estimatedRemaining > 0 &&
+              normalized.status === 'plotting' && (
+                <div>
+                  <span style={{ color: 'var(--color-text-secondary)' }}>Remaining: </span>
+                  <span>{formatTime(normalized.estimatedRemaining)}</span>
+                </div>
+              )}
+          </div>
+
+          {/* Emergency stop & report problem controls during active plotting/paused states */}
+          {(normalized.status === 'plotting' || normalized.status === 'paused') &&
+            (onEmergencyStop || onReportProblem) && (
+              <div className="flex gap-2" style={{ marginTop: 12 }}>
+                {onEmergencyStop && (
+                  <button
+                    className="btn"
+                    onClick={onEmergencyStop}
+                    style={{
+                      fontSize: '0.8125rem',
+                      background: 'var(--color-error)',
+                      color: '#ffffff',
+                      fontWeight: 600,
+                    }}
+                  >
+                    <OctagonAlert size={14} />
+                    Emergency Stop
+                  </button>
+                )}
+                {onReportProblem && (
+                  <button
+                    className="btn btn-secondary"
+                    onClick={onReportProblem}
+                    style={{ fontSize: '0.8125rem' }}
+                  >
+                    <AlertTriangle size={14} />
+                    Report a Problem
+                  </button>
+                )}
+              </div>
+            )}
+        </>
       )}
 
       {/* Structured error display with remediation */}
       {error && (
-        <div style={{ marginTop: 16 }}>
+        <div style={{ marginTop: normalized ? 16 : 0 }}>
           <ErrorAlert
             error={error}
             onRecoveryAction={onRecoveryAction}
@@ -150,12 +190,13 @@ export function PlotProgress({ progress, error, onRecoveryAction, onReportProble
       )}
 
       {/* Fallback simple error display if no structured error */}
-      {!error && normalized.errorMessage && (
+      {!error && normalized?.errorMessage && (
         <div
           style={{
             marginTop: 12,
             padding: 12,
             background: 'rgba(239, 68, 68, 0.1)',
+            border: '1px solid var(--color-error)',
             borderRadius: 'var(--radius)',
             color: 'var(--color-error)',
             fontSize: '0.875rem',

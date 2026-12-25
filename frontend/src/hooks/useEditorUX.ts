@@ -1,8 +1,10 @@
 import { useEffect, useState, useCallback } from 'react';
 import { Canvas, FabricObject, ActiveSelection, Group } from 'fabric';
-import { useHistoryStore } from '../stores/historyStore';
-import { useKeyboardShortcuts } from './useKeyboardShortcuts';
+import { useHistoryStore, isSystemOverlayObject } from '../stores/historyStore';
+import { useCanvasStore } from '../stores/canvasStore';
+import { useKeyboardShortcuts, sendObjectToBackSafely } from './useKeyboardShortcuts';
 import type { ZoomControls } from '../components/canvas/FabricCanvas';
+import type { CanvasSide } from '../types';
 
 interface ContextMenuState {
   x: number;
@@ -14,58 +16,105 @@ interface EditorUXOptions {
   canvas: Canvas | null;
   selectedObject: FabricObject | null;
   zoomControls: ZoomControls | null;
+  projectId?: string;
+  activeSide?: CanvasSide;
   onDelete?: () => void;
   onDuplicate?: () => void;
+  onSave?: () => void | Promise<void>;
 }
 
 export function useEditorUX({
   canvas,
   selectedObject,
   zoomControls,
+  projectId,
+  activeSide,
   onDelete,
   onDuplicate,
+  onSave,
 }: EditorUXOptions) {
-  const { saveState, undo, redo, canUndo, canRedo, isRestoring } = useHistoryStore();
-  const [contextMenu, setContextMenu] = useState<ContextMenuState>({ x: 0, y: 0, visible: false });
-  const [clipboard, setClipboard] = useState<FabricObject | null>(null);
+  const undoStackLength = useHistoryStore((state) => state.undoStack.length);
+  const redoStackLength = useHistoryStore((state) => state.redoStack.length);
+  const saveState = useHistoryStore((state) => state.saveState);
+  const undo = useHistoryStore((state) => state.undo);
+  const redo = useHistoryStore((state) => state.redo);
+  const clearHistory = useHistoryStore((state) => state.clear);
 
-  // Setup keyboard shortcuts
+  const clipboard = useCanvasStore((state) => state.clipboard);
+  const setClipboard = useCanvasStore((state) => state.setClipboard);
+  const setDirty = useCanvasStore((state) => state.setDirty);
+
+  const [contextMenu, setContextMenu] = useState<ContextMenuState>({
+    x: 0,
+    y: 0,
+    visible: false,
+  });
+
+  // Setup keyboard shortcuts (single owner of keyboard handling)
   useKeyboardShortcuts({
     canvas,
     selectedObject,
     onDelete,
     onDuplicate,
+    onSave,
     zoomControls,
   });
 
-  // Setup canvas event handlers for history
+  // Clear history whenever project or active side changes so undo never leaks across sides/projects
+  useEffect(() => {
+    clearHistory();
+  }, [projectId, activeSide, clearHistory]);
+
+  // Setup canvas event handlers for history — NEVER depends on isRestoring!
   useEffect(() => {
     if (!canvas) return;
 
-    const handleModified = () => {
-      if (!isRestoring) {
+    const shouldRecord = (target?: FabricObject) => {
+      if (useHistoryStore.getState().isRestoring) return false;
+      if (target && isSystemOverlayObject(target)) return false;
+      return true;
+    };
+
+    const handleModified = (e: { target?: FabricObject }) => {
+      if (shouldRecord(e.target)) {
         saveState(canvas);
       }
     };
 
-    const handleAdded = () => {
-      if (!isRestoring) {
+    const handleAdded = (e: { target?: FabricObject }) => {
+      if (shouldRecord(e.target)) {
         saveState(canvas);
       }
     };
 
-    const handleRemoved = () => {
-      if (!isRestoring) {
+    const handleRemoved = (e: { target?: FabricObject }) => {
+      if (shouldRecord(e.target)) {
         saveState(canvas);
       }
+    };
+
+    const handleTextEditingExited = () => {
+      if (!useHistoryStore.getState().isRestoring) {
+        saveState(canvas);
+      }
+    };
+
+    // Seed initial baseline snapshot once per canvas/side load
+    const handleCanvasLoaded = (event: Event) => {
+      const detail = (event as CustomEvent<{ canvas?: Canvas }>).detail;
+      if (detail?.canvas !== canvas) return;
+      clearHistory();
+      saveState(canvas);
     };
 
     canvas.on('object:modified', handleModified);
     canvas.on('object:added', handleAdded);
     canvas.on('object:removed', handleRemoved);
+    canvas.on('text:editing:exited', handleTextEditingExited);
+    window.addEventListener('canvas:loaded', handleCanvasLoaded);
 
-    // Save initial state
-    if (!isRestoring) {
+    // Seed initial snapshot if stack is currently empty
+    if (useHistoryStore.getState().undoStack.length === 0 && !useHistoryStore.getState().isRestoring) {
       saveState(canvas);
     }
 
@@ -73,20 +122,22 @@ export function useEditorUX({
       canvas.off('object:modified', handleModified);
       canvas.off('object:added', handleAdded);
       canvas.off('object:removed', handleRemoved);
+      canvas.off('text:editing:exited', handleTextEditingExited);
+      window.removeEventListener('canvas:loaded', handleCanvasLoaded);
     };
-  }, [canvas, saveState, isRestoring]);
+  }, [canvas, saveState, clearHistory]);
 
   // Context menu handler
   useEffect(() => {
     if (!canvas) return;
 
-    const handleContextMenu = (e: any) => {
+    const handleContextMenu = (e: { e: Event }) => {
       const evt = e.e as MouseEvent;
       evt.preventDefault();
       setContextMenu({ x: evt.clientX, y: evt.clientY, visible: true });
     };
 
-    const handleMouseDown = (e: any) => {
+    const handleMouseDown = (e: { e: Event }) => {
       if ((e.e as MouseEvent).button === 2) {
         handleContextMenu(e);
       }
@@ -99,17 +150,19 @@ export function useEditorUX({
     };
   }, [canvas]);
 
-  // Context menu actions
+  // Context menu actions (sharing clipboard via canvasStore)
   const handleCopy = useCallback(() => {
-    if (!selectedObject) return;
-    selectedObject.clone().then((cloned: FabricObject) => {
+    const target = canvas?.getActiveObject() || selectedObject;
+    if (!target) return;
+    target.clone().then((cloned: FabricObject) => {
       setClipboard(cloned);
     });
-  }, [selectedObject]);
+  }, [canvas, selectedObject, setClipboard]);
 
   const handleCut = useCallback(() => {
-    if (!canvas || !selectedObject) return;
-    selectedObject.clone().then((cloned: FabricObject) => {
+    const target = canvas?.getActiveObject() || selectedObject;
+    if (!canvas || !target) return;
+    target.clone().then((cloned: FabricObject) => {
       setClipboard(cloned);
       const active = canvas.getActiveObjects();
       if (active.length > 0) {
@@ -119,11 +172,12 @@ export function useEditorUX({
         saveState(canvas);
       }
     });
-  }, [canvas, selectedObject, saveState]);
+  }, [canvas, selectedObject, setClipboard, saveState]);
 
   const handlePaste = useCallback(() => {
-    if (!canvas || !clipboard) return;
-    clipboard.clone().then((cloned: FabricObject) => {
+    const currentClipboard = useCanvasStore.getState().clipboard;
+    if (!canvas || !currentClipboard) return;
+    currentClipboard.clone().then((cloned: FabricObject) => {
       cloned.set({
         left: (cloned.left || 0) + 10,
         top: (cloned.top || 0) + 10,
@@ -134,14 +188,15 @@ export function useEditorUX({
       saveState(canvas);
       setClipboard(cloned);
     });
-  }, [canvas, clipboard, saveState]);
+  }, [canvas, setClipboard, saveState]);
 
   const handleDuplicate = useCallback(() => {
-    if (!canvas || !selectedObject) return;
+    const target = canvas?.getActiveObject() || selectedObject;
+    if (!canvas || !target) return;
     if (onDuplicate) {
       onDuplicate();
     } else {
-      selectedObject.clone().then((cloned: FabricObject) => {
+      target.clone().then((cloned: FabricObject) => {
         cloned.set({
           left: (cloned.left || 0) + 10,
           top: (cloned.top || 0) + 10,
@@ -170,29 +225,35 @@ export function useEditorUX({
   }, [canvas, onDelete, saveState]);
 
   const handleBringToFront = useCallback(() => {
-    if (!canvas || !selectedObject) return;
-    canvas.bringObjectToFront(selectedObject);
+    const target = canvas?.getActiveObject() || selectedObject;
+    if (!canvas || !target) return;
+    canvas.bringObjectToFront(target);
     canvas.requestRenderAll();
+    canvas.fire('object:modified', { target });
     saveState(canvas);
   }, [canvas, selectedObject, saveState]);
 
   const handleSendToBack = useCallback(() => {
-    if (!canvas || !selectedObject) return;
-    canvas.sendObjectToBack(selectedObject);
+    const target = canvas?.getActiveObject() || selectedObject;
+    if (!canvas || !target) return;
+    sendObjectToBackSafely(canvas, target);
     canvas.requestRenderAll();
+    canvas.fire('object:modified', { target });
     saveState(canvas);
   }, [canvas, selectedObject, saveState]);
 
   const handleLock = useCallback(() => {
-    if (!canvas || !selectedObject) return;
-    selectedObject.set({
+    const target = canvas?.getActiveObject() || selectedObject;
+    if (!canvas || !target) return;
+    target.set({
       selectable: false,
       evented: false,
     });
     canvas.discardActiveObject();
     canvas.requestRenderAll();
+    setDirty(true);
     saveState(canvas);
-  }, [canvas, selectedObject, saveState]);
+  }, [canvas, selectedObject, setDirty, saveState]);
 
   const handleUnlock = useCallback(() => {
     if (!canvas || !selectedObject) return;
@@ -201,17 +262,19 @@ export function useEditorUX({
       evented: true,
     });
     canvas.requestRenderAll();
+    setDirty(true);
     saveState(canvas);
-  }, [canvas, selectedObject, saveState]);
+  }, [canvas, selectedObject, setDirty, saveState]);
 
   const handleGroup = useCallback(() => {
     if (!canvas) return;
     const activeObj = canvas.getActiveObject();
     if (activeObj && activeObj.type === 'activeSelection') {
       const selection = activeObj as ActiveSelection;
-      const objects = selection.getObjects();
-      const group = new Group(objects);
+      const objects = selection.removeAll();
+      canvas.discardActiveObject();
       canvas.remove(...objects);
+      const group = new Group(objects);
       canvas.add(group);
       canvas.setActiveObject(group);
       canvas.requestRenderAll();
@@ -224,11 +287,11 @@ export function useEditorUX({
     const activeObj = canvas.getActiveObject();
     if (activeObj && activeObj.type === 'group') {
       const group = activeObj as Group;
-      const items = group.getObjects();
+      // Fabric v7 removeAll() applies parent group transform back onto each child in canvas space
+      const items = group.removeAll();
+      canvas.discardActiveObject();
       canvas.remove(group);
-      items.forEach((item: FabricObject) => {
-        canvas.add(item);
-      });
+      canvas.add(...items);
       const selection = new ActiveSelection(items, { canvas });
       canvas.setActiveObject(selection);
       canvas.requestRenderAll();
@@ -237,24 +300,24 @@ export function useEditorUX({
   }, [canvas, saveState]);
 
   const handleUndo = useCallback(async () => {
-    if (canvas && canUndo()) {
+    if (canvas && useHistoryStore.getState().canUndo()) {
       try {
         await undo(canvas);
       } catch (error) {
         console.error('Undo failed:', error);
       }
     }
-  }, [canvas, undo, canUndo]);
+  }, [canvas, undo]);
 
   const handleRedo = useCallback(async () => {
-    if (canvas && canRedo()) {
+    if (canvas && useHistoryStore.getState().canRedo()) {
       try {
         await redo(canvas);
       } catch (error) {
         console.error('Redo failed:', error);
       }
     }
-  }, [canvas, redo, canRedo]);
+  }, [canvas, redo]);
 
   const closeContextMenu = useCallback(() => {
     setContextMenu((prev) => ({ ...prev, visible: false }));
@@ -262,8 +325,8 @@ export function useEditorUX({
 
   return {
     // History
-    canUndo: canUndo(),
-    canRedo: canRedo(),
+    canUndo: undoStackLength > 1,
+    canRedo: redoStackLength > 0,
     handleUndo,
     handleRedo,
 

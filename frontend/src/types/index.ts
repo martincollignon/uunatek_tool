@@ -1,37 +1,60 @@
 // Paper sizes
-export type PaperSize = 'business_card' | 'a6' | 'a5' | 'a4' | 'a3' | 'custom';
+export type PaperSize =
+  | 'business_card'
+  | 'a6'
+  | 'a5'
+  | 'a4'
+  | 'us_letter'
+  | 'a3'
+  | 'custom';
 
 export const PAPER_DIMENSIONS: Record<PaperSize, { width: number; height: number; label: string }> = {
-  business_card: { width: 85, height: 55, label: 'Business Card (85x55mm)' },
-  a6: { width: 105, height: 148, label: 'A6 (105x148mm)' },
-  a5: { width: 148, height: 210, label: 'A5 (148x210mm)' },
-  a4: { width: 210, height: 297, label: 'A4 (210x297mm)' },
-  a3: { width: 297, height: 420, label: 'A3 (297x420mm)' },
-  custom: { width: 210, height: 297, label: 'Custom' },
+  business_card: { width: 85, height: 55, label: 'Business Card (85 × 55 mm)' },
+  a6: { width: 105, height: 148, label: 'A6 (105 × 148 mm)' },
+  a5: { width: 148, height: 210, label: 'A5 (148 × 210 mm)' },
+  a4: { width: 210, height: 297, label: 'A4 (210 × 297 mm)' },
+  us_letter: { width: 215.9, height: 279.4, label: 'US Letter (215.9 × 279.4 mm)' },
+  a3: { width: 297, height: 420, label: 'A3 (297 × 420 mm)' },
+  custom: { width: 210, height: 297, label: 'Custom Size' },
 };
 
 // Envelope sizes
-export type EnvelopeSize = 'c7' | 'c7_6' | 'dl' | 'c6' | 'c5' | 'c4';
+export type EnvelopeSize =
+  | 'none'
+  | 'c7'
+  | 'c7_6'
+  | 'c6'
+  | 'dl'
+  | 'c5'
+  | 'c4'
+  | 'a2'
+  | 'a7'
+  | 'us_standard'
+  | 'custom';
 
-export const ENVELOPE_DIMENSIONS: Record<EnvelopeSize, { width: number; height: number; label: string }> = {
-  c7: { width: 81, height: 114, label: 'C7 (81x114mm)' },
-  c7_6: { width: 81, height: 162, label: 'C7/6 (81x162mm)' },
-  dl: { width: 220, height: 110, label: 'DL (220x110mm)' },
-  c6: { width: 162, height: 114, label: 'C6 (162x114mm)' },
-  c5: { width: 229, height: 162, label: 'C5 (229x162mm)' },
-  c4: { width: 324, height: 229, label: 'C4 (324x229mm)' },
+export interface EnvelopeDimension {
+  width: number;
+  height: number;
+  name: string;
+  label: string;
+}
+
+export const ENVELOPE_DIMENSIONS: Record<EnvelopeSize, EnvelopeDimension> = {
+  none: { width: 0, height: 0, name: 'None', label: 'No Envelope' },
+  c7: { width: 81, height: 114, name: 'C7', label: 'C7 (81 × 114 mm)' },
+  c7_6: { width: 81, height: 162, name: 'C7/6', label: 'C7/6 (81 × 162 mm)' },
+  c6: { width: 162, height: 114, name: 'C6', label: 'C6 (162 × 114 mm — A6 / Quarter A4)' },
+  dl: { width: 220, height: 110, name: 'DL', label: 'DL (220 × 110 mm — A4 Tri-fold)' },
+  c5: { width: 229, height: 162, name: 'C5', label: 'C5 (229 × 162 mm — A4 Half-fold)' },
+  c4: { width: 324, height: 229, name: 'C4', label: 'C4 (324 × 229 mm — Flat A4)' },
+  a2: { width: 146, height: 111, name: 'A2', label: 'A2 Invitation (146 × 111 mm)' },
+  a7: { width: 184, height: 133, name: 'A7', label: 'A7 Greeting Card (184 × 133 mm)' },
+  us_standard: { width: 241.3, height: 104.8, name: 'US #10', label: 'US Standard #10 (241.3 × 104.8 mm)' },
+  custom: { width: 220, height: 110, name: 'Custom', label: 'Custom Envelope' },
 };
 
-export const ENVELOPE_SIZES: Record<string, { name: string; width: number; height: number }> = {
-  c7: { name: 'C7', width: 81, height: 114 },
-  c7_6: { name: 'C7/6', width: 81, height: 162 },
-  dl: { name: 'DL', width: 220, height: 110 },
-  c6: { name: 'C6', width: 162, height: 114 },
-  c5: { name: 'C5', width: 229, height: 162 },
-  c4: { name: 'C4', width: 324, height: 229 },
-  us_standard: { name: 'US Standard (#10)', width: 241, height: 105 },
-  a2: { name: 'A2', width: 146, height: 111 },
-};
+/** Alias for backward compatibility */
+export const ENVELOPE_SIZES = ENVELOPE_DIMENSIONS;
 
 // Project
 export interface EnvelopeAddress {
@@ -55,6 +78,9 @@ export interface Project {
   custom_height_mm?: number;
   is_double_sided: boolean;
   include_envelope: boolean;
+  envelope_size?: EnvelopeSize;
+  envelope_width_mm?: number;
+  envelope_height_mm?: number;
   envelope_address?: EnvelopeAddress;
   canvas_front?: Record<string, unknown>;
   canvas_back?: Record<string, unknown>;
@@ -70,11 +96,22 @@ export interface ProjectCreate {
   custom_height_mm?: number;
   is_double_sided: boolean;
   include_envelope: boolean;
+  envelope_size?: EnvelopeSize;
+  envelope_width_mm?: number;
+  envelope_height_mm?: number;
   envelope_address?: EnvelopeAddress;
 }
 
-// Plotter
-export type PlotState = 'idle' | 'connecting' | 'plotting' | 'paused' | 'completed' | 'error' | 'cancelled';
+// Plotter (kept compatible with workflow/PlotProgress & legacy consumers)
+export type PlotState =
+  | 'idle'
+  | 'connecting'
+  | 'plotting'
+  | 'paused'
+  | 'completed'
+  | 'error'
+  | 'cancelled';
+
 export type PenState = 'up' | 'down' | 'unknown';
 
 export interface PlotterStatus {
@@ -93,15 +130,7 @@ export interface PlotProgress {
   estimated_remaining: number;
   current_side?: string;
   error_message?: string;
-  error_code?: string;  // Structured error code (e.g., PLT-C004)
-}
-
-export interface SerialPort {
-  device: string;
-  description: string;
-  hwid: string;
-  is_compatible: boolean;
-  device_name?: string;
+  error_code?: string; // Structured error code (e.g., PLT-C004)
 }
 
 // Workflow

@@ -1,4 +1,5 @@
-import { Canvas, FabricObject } from 'fabric';
+import { ActiveSelection, Canvas, FabricObject } from 'fabric';
+import { useCanvasStore } from '../stores/canvasStore';
 
 export interface AlignmentOptions {
   canvasWidth: number;
@@ -6,232 +7,254 @@ export interface AlignmentOptions {
 }
 
 /**
- * Align selected objects to the left edge
+ * Helper to execute an alignment mutation cleanly in Fabric.js v7.
+ * Handles ActiveSelection by temporarily ungrouping selection coordinates into
+ * world/scene space, applying delta shifts based on `getBoundingRect()`,
+ * re-forming the ActiveSelection, firing `object:modified`, and marking dirty.
  */
-export function alignLeft(canvas: Canvas): void {
+function withAlignedObjects(
+  canvas: Canvas,
+  mutator: (objects: FabricObject[]) => void
+): void {
   const activeObjects = canvas.getActiveObjects();
   if (activeObjects.length === 0) return;
 
-  // Find leftmost position
-  const leftmost = Math.min(...activeObjects.map((obj) => obj.left || 0));
+  const activeObj = canvas.getActiveObject();
+  const isMultiSelection =
+    activeObjects.length > 1 &&
+    (activeObj instanceof ActiveSelection || activeObj?.type === 'activeSelection');
 
-  activeObjects.forEach((obj) => {
-    obj.set('left', leftmost);
-    obj.setCoords();
-  });
-
-  canvas.requestRenderAll();
-}
-
-/**
- * Align selected objects to horizontal center
- */
-export function alignCenterHorizontal(canvas: Canvas, canvasWidth: number): void {
-  const activeObjects = canvas.getActiveObjects();
-  if (activeObjects.length === 0) return;
-
-  if (activeObjects.length === 1) {
-    // Align to canvas center
-    const obj = activeObjects[0];
-    const objWidth = (obj.width || 0) * (obj.scaleX || 1);
-    obj.set('left', (canvasWidth - objWidth) / 2);
-    obj.setCoords();
-  } else {
-    // Align to center of selection
-    const bounds = getSelectionBounds(activeObjects);
-    const centerX = bounds.left + bounds.width / 2;
-
-    activeObjects.forEach((obj) => {
-      const objWidth = (obj.width || 0) * (obj.scaleX || 1);
-      obj.set('left', centerX - objWidth / 2);
-      obj.setCoords();
-    });
+  if (isMultiSelection) {
+    canvas.discardActiveObject();
   }
 
-  canvas.requestRenderAll();
-}
+  mutator(activeObjects);
 
-/**
- * Align selected objects to the right edge
- */
-export function alignRight(canvas: Canvas): void {
-  const activeObjects = canvas.getActiveObjects();
-  if (activeObjects.length === 0) return;
-
-  // Find rightmost position
-  const rightmost = Math.max(
-    ...activeObjects.map((obj) => (obj.left || 0) + (obj.width || 0) * (obj.scaleX || 1))
-  );
-
-  activeObjects.forEach((obj) => {
-    const objWidth = (obj.width || 0) * (obj.scaleX || 1);
-    obj.set('left', rightmost - objWidth);
-    obj.setCoords();
-  });
-
-  canvas.requestRenderAll();
-}
-
-/**
- * Align selected objects to the top edge
- */
-export function alignTop(canvas: Canvas): void {
-  const activeObjects = canvas.getActiveObjects();
-  if (activeObjects.length === 0) return;
-
-  // Find topmost position
-  const topmost = Math.min(...activeObjects.map((obj) => obj.top || 0));
-
-  activeObjects.forEach((obj) => {
-    obj.set('top', topmost);
-    obj.setCoords();
-  });
-
-  canvas.requestRenderAll();
-}
-
-/**
- * Align selected objects to vertical middle
- */
-export function alignMiddleVertical(canvas: Canvas, canvasHeight: number): void {
-  const activeObjects = canvas.getActiveObjects();
-  if (activeObjects.length === 0) return;
-
-  if (activeObjects.length === 1) {
-    // Align to canvas middle
-    const obj = activeObjects[0];
-    const objHeight = (obj.height || 0) * (obj.scaleY || 1);
-    obj.set('top', (canvasHeight - objHeight) / 2);
-    obj.setCoords();
-  } else {
-    // Align to middle of selection
-    const bounds = getSelectionBounds(activeObjects);
-    const centerY = bounds.top + bounds.height / 2;
-
-    activeObjects.forEach((obj) => {
-      const objHeight = (obj.height || 0) * (obj.scaleY || 1);
-      obj.set('top', centerY - objHeight / 2);
-      obj.setCoords();
-    });
+  if (isMultiSelection) {
+    const selection = new ActiveSelection(activeObjects, { canvas });
+    canvas.setActiveObject(selection);
+    selection.setCoords();
   }
 
+  const target = canvas.getActiveObject() ?? activeObjects[0];
   canvas.requestRenderAll();
+  canvas.fire('object:modified', { target });
+  useCanvasStore.getState().setDirty(true);
 }
 
 /**
- * Align selected objects to the bottom edge
+ * Shift an object by (dx, dy) in scene coordinates regardless of originX/originY or rotation.
  */
-export function alignBottom(canvas: Canvas): void {
-  const activeObjects = canvas.getActiveObjects();
-  if (activeObjects.length === 0) return;
-
-  // Find bottommost position
-  const bottommost = Math.max(
-    ...activeObjects.map((obj) => (obj.top || 0) + (obj.height || 0) * (obj.scaleY || 1))
-  );
-
-  activeObjects.forEach((obj) => {
-    const objHeight = (obj.height || 0) * (obj.scaleY || 1);
-    obj.set('top', bottommost - objHeight);
-    obj.setCoords();
+function shiftObject(obj: FabricObject, dx: number, dy: number): void {
+  if (dx === 0 && dy === 0) return;
+  obj.set({
+    left: (obj.left ?? 0) + dx,
+    top: (obj.top ?? 0) + dy,
   });
-
-  canvas.requestRenderAll();
+  obj.setCoords();
 }
 
 /**
- * Distribute selected objects horizontally with equal spacing
- */
-export function distributeHorizontally(canvas: Canvas): void {
-  const activeObjects = canvas.getActiveObjects();
-  if (activeObjects.length < 3) return;
-
-  // Sort by left position
-  const sorted = [...activeObjects].sort((a, b) => (a.left || 0) - (b.left || 0));
-
-  // Calculate total width and spacing
-  const leftmost = sorted[0].left || 0;
-  const rightmost = (sorted[sorted.length - 1].left || 0) +
-    (sorted[sorted.length - 1].width || 0) * (sorted[sorted.length - 1].scaleX || 1);
-  const totalWidth = rightmost - leftmost;
-
-  const objectsWidth = sorted.reduce(
-    (sum, obj) => sum + (obj.width || 0) * (obj.scaleX || 1),
-    0
-  );
-  const spacing = (totalWidth - objectsWidth) / (sorted.length - 1);
-
-  // Distribute objects
-  let currentLeft = leftmost;
-  sorted.forEach((obj, index) => {
-    if (index > 0 && index < sorted.length - 1) {
-      obj.set('left', currentLeft);
-      obj.setCoords();
-    }
-    currentLeft += (obj.width || 0) * (obj.scaleX || 1) + spacing;
-  });
-
-  canvas.requestRenderAll();
-}
-
-/**
- * Distribute selected objects vertically with equal spacing
- */
-export function distributeVertically(canvas: Canvas): void {
-  const activeObjects = canvas.getActiveObjects();
-  if (activeObjects.length < 3) return;
-
-  // Sort by top position
-  const sorted = [...activeObjects].sort((a, b) => (a.top || 0) - (b.top || 0));
-
-  // Calculate total height and spacing
-  const topmost = sorted[0].top || 0;
-  const bottommost = (sorted[sorted.length - 1].top || 0) +
-    (sorted[sorted.length - 1].height || 0) * (sorted[sorted.length - 1].scaleY || 1);
-  const totalHeight = bottommost - topmost;
-
-  const objectsHeight = sorted.reduce(
-    (sum, obj) => sum + (obj.height || 0) * (obj.scaleY || 1),
-    0
-  );
-  const spacing = (totalHeight - objectsHeight) / (sorted.length - 1);
-
-  // Distribute objects
-  let currentTop = topmost;
-  sorted.forEach((obj, index) => {
-    if (index > 0 && index < sorted.length - 1) {
-      obj.set('top', currentTop);
-      obj.setCoords();
-    }
-    currentTop += (obj.height || 0) * (obj.scaleY || 1) + spacing;
-  });
-
-  canvas.requestRenderAll();
-}
-
-/**
- * Helper function to get bounds of multiple objects
+ * Get the combined scene bounding box of a list of objects.
  */
 function getSelectionBounds(objects: FabricObject[]): {
   left: number;
   top: number;
+  right: number;
+  bottom: number;
   width: number;
   height: number;
 } {
-  const lefts = objects.map((obj) => obj.left || 0);
-  const tops = objects.map((obj) => obj.top || 0);
-  const rights = objects.map((obj) => (obj.left || 0) + (obj.width || 0) * (obj.scaleX || 1));
-  const bottoms = objects.map((obj) => (obj.top || 0) + (obj.height || 0) * (obj.scaleY || 1));
-
-  const left = Math.min(...lefts);
-  const top = Math.min(...tops);
-  const right = Math.max(...rights);
-  const bottom = Math.max(...bottoms);
+  const rects = objects.map((obj) => obj.getBoundingRect());
+  const left = Math.min(...rects.map((r) => r.left));
+  const top = Math.min(...rects.map((r) => r.top));
+  const right = Math.max(...rects.map((r) => r.left + r.width));
+  const bottom = Math.max(...rects.map((r) => r.top + r.height));
 
   return {
     left,
     top,
+    right,
+    bottom,
     width: right - left,
     height: bottom - top,
   };
+}
+
+/**
+ * Align selected objects to the left edge (or canvas left edge for a single object).
+ */
+export function alignLeft(canvas: Canvas): void {
+  withAlignedObjects(canvas, (objects) => {
+    const targetLeft =
+      objects.length === 1
+        ? 0
+        : Math.min(...objects.map((obj) => obj.getBoundingRect().left));
+
+    objects.forEach((obj) => {
+      const rect = obj.getBoundingRect();
+      shiftObject(obj, targetLeft - rect.left, 0);
+    });
+  });
+}
+
+/**
+ * Align selected objects to horizontal center (canvas center for 1 object, selection center for 2+).
+ */
+export function alignCenterHorizontal(canvas: Canvas, canvasWidth: number): void {
+  withAlignedObjects(canvas, (objects) => {
+    if (objects.length === 1) {
+      const obj = objects[0];
+      const rect = obj.getBoundingRect();
+      const targetCenterX = canvasWidth / 2;
+      const currentCenterX = rect.left + rect.width / 2;
+      shiftObject(obj, targetCenterX - currentCenterX, 0);
+    } else {
+      const bounds = getSelectionBounds(objects);
+      const centerX = bounds.left + bounds.width / 2;
+
+      objects.forEach((obj) => {
+        const rect = obj.getBoundingRect();
+        const currentCenterX = rect.left + rect.width / 2;
+        shiftObject(obj, centerX - currentCenterX, 0);
+      });
+    }
+  });
+}
+
+/**
+ * Align selected objects to the right edge (or canvas right edge for a single object).
+ */
+export function alignRight(canvas: Canvas, canvasWidth?: number): void {
+  withAlignedObjects(canvas, (objects) => {
+    const targetRight =
+      objects.length === 1 && typeof canvasWidth === 'number' && canvasWidth > 0
+        ? canvasWidth
+        : Math.max(...objects.map((obj) => {
+            const r = obj.getBoundingRect();
+            return r.left + r.width;
+          }));
+
+    objects.forEach((obj) => {
+      const rect = obj.getBoundingRect();
+      const currentRight = rect.left + rect.width;
+      shiftObject(obj, targetRight - currentRight, 0);
+    });
+  });
+}
+
+/**
+ * Align selected objects to the top edge (or canvas top edge for a single object).
+ */
+export function alignTop(canvas: Canvas): void {
+  withAlignedObjects(canvas, (objects) => {
+    const targetTop =
+      objects.length === 1
+        ? 0
+        : Math.min(...objects.map((obj) => obj.getBoundingRect().top));
+
+    objects.forEach((obj) => {
+      const rect = obj.getBoundingRect();
+      shiftObject(obj, 0, targetTop - rect.top);
+    });
+  });
+}
+
+/**
+ * Align selected objects to vertical middle (canvas middle for 1 object, selection middle for 2+).
+ */
+export function alignMiddleVertical(canvas: Canvas, canvasHeight: number): void {
+  withAlignedObjects(canvas, (objects) => {
+    if (objects.length === 1) {
+      const obj = objects[0];
+      const rect = obj.getBoundingRect();
+      const targetCenterY = canvasHeight / 2;
+      const currentCenterY = rect.top + rect.height / 2;
+      shiftObject(obj, 0, targetCenterY - currentCenterY);
+    } else {
+      const bounds = getSelectionBounds(objects);
+      const centerY = bounds.top + bounds.height / 2;
+
+      objects.forEach((obj) => {
+        const rect = obj.getBoundingRect();
+        const currentCenterY = rect.top + rect.height / 2;
+        shiftObject(obj, 0, centerY - currentCenterY);
+      });
+    }
+  });
+}
+
+/**
+ * Align selected objects to the bottom edge (or canvas bottom edge for a single object).
+ */
+export function alignBottom(canvas: Canvas, canvasHeight?: number): void {
+  withAlignedObjects(canvas, (objects) => {
+    const targetBottom =
+      objects.length === 1 && typeof canvasHeight === 'number' && canvasHeight > 0
+        ? canvasHeight
+        : Math.max(...objects.map((obj) => {
+            const r = obj.getBoundingRect();
+            return r.top + r.height;
+          }));
+
+    objects.forEach((obj) => {
+      const rect = obj.getBoundingRect();
+      const currentBottom = rect.top + rect.height;
+      shiftObject(obj, 0, targetBottom - currentBottom);
+    });
+  });
+}
+
+/**
+ * Distribute selected objects horizontally with equal spacing between bounding boxes.
+ */
+export function distributeHorizontally(canvas: Canvas): void {
+  if (canvas.getActiveObjects().length < 3) return;
+
+  withAlignedObjects(canvas, (objects) => {
+    const items = objects
+      .map((obj) => ({ obj, rect: obj.getBoundingRect() }))
+      .sort((a, b) => a.rect.left - b.rect.left);
+
+    const leftmost = items[0].rect.left;
+    const rightmost = items[items.length - 1].rect.left + items[items.length - 1].rect.width;
+    const totalWidth = rightmost - leftmost;
+    const objectsWidth = items.reduce((sum, item) => sum + item.rect.width, 0);
+    const spacing = (totalWidth - objectsWidth) / (items.length - 1);
+
+    let currentLeft = leftmost;
+    items.forEach((item, index) => {
+      if (index > 0 && index < items.length - 1) {
+        shiftObject(item.obj, currentLeft - item.rect.left, 0);
+      }
+      currentLeft += item.rect.width + spacing;
+    });
+  });
+}
+
+/**
+ * Distribute selected objects vertically with equal spacing between bounding boxes.
+ */
+export function distributeVertically(canvas: Canvas): void {
+  if (canvas.getActiveObjects().length < 3) return;
+
+  withAlignedObjects(canvas, (objects) => {
+    const items = objects
+      .map((obj) => ({ obj, rect: obj.getBoundingRect() }))
+      .sort((a, b) => a.rect.top - b.rect.top);
+
+    const topmost = items[0].rect.top;
+    const bottommost = items[items.length - 1].rect.top + items[items.length - 1].rect.height;
+    const totalHeight = bottommost - topmost;
+    const objectsHeight = items.reduce((sum, item) => sum + item.rect.height, 0);
+    const spacing = (totalHeight - objectsHeight) / (items.length - 1);
+
+    let currentTop = topmost;
+    items.forEach((item, index) => {
+      if (index > 0 && index < items.length - 1) {
+        shiftObject(item.obj, 0, currentTop - item.rect.top);
+      }
+      currentTop += item.rect.height + spacing;
+    });
+  });
 }

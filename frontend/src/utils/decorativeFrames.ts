@@ -21,6 +21,14 @@ export interface FrameOptions {
   drawBorder?: boolean;
 }
 
+function attachFrameMetadata(group: Group, frameType: string): Group {
+  (group as Group & { data?: { isFrame: boolean; frameType: string } }).data = {
+    isFrame: true,
+    frameType,
+  };
+  return group;
+}
+
 /**
  * Creates corner bracket frames - L-shaped brackets at each corner
  */
@@ -101,17 +109,16 @@ export function createCornerBrackets(options: FrameOptions): Group | null {
   );
 
   const group = new Group(paths, {
-    left: 0,
-    top: 0,
+    left: margin,
+    top: margin,
+    originX: 'left',
+    originY: 'top',
     selectable: true,
   });
 
-  return group;
+  return attachFrameMetadata(group, 'corner-brackets');
 }
 
-/**
- * Creates corner flourish frames - Simple curved flourishes at corners
- */
 export function createCornerFlourish(options: FrameOptions): Group | null {
   const {
     widthMm,
@@ -188,12 +195,14 @@ export function createCornerFlourish(options: FrameOptions): Group | null {
   );
 
   const group = new Group(paths, {
-    left: 0,
-    top: 0,
+    left: margin,
+    top: margin,
+    originX: 'left',
+    originY: 'top',
     selectable: true,
   });
 
-  return group;
+  return attachFrameMetadata(group, 'corner-flourish');
 }
 
 /**
@@ -327,12 +336,14 @@ export function createArtDecoCorners(options: FrameOptions): Group | null {
   );
 
   const group = new Group(paths, {
-    left: 0,
-    top: 0,
+    left: margin,
+    top: margin,
+    originX: 'left',
+    originY: 'top',
     selectable: true,
   });
 
-  return group;
+  return attachFrameMetadata(group, 'art-deco-corners');
 }
 
 /**
@@ -342,6 +353,7 @@ export function createDottedBorder(options: FrameOptions): Group | null {
   const {
     widthMm,
     heightMm,
+    strokeWidth = 2,
     strokeColor = '#000000',
     marginMm = 5,
     drawBorder = true,
@@ -356,7 +368,7 @@ export function createDottedBorder(options: FrameOptions): Group | null {
   const width = widthMm * SCALE;
   const height = heightMm * SCALE;
   const margin = marginMm * SCALE;
-  const dotRadius = 1.5; // 1.5px radius for dots
+  const dotRadius = Math.max(0.5, strokeWidth); // Honor strokeWidth for dot size
   const spacing = 8 * SCALE; // 8mm spacing between dots
 
   const objects: Circle[] = [];
@@ -422,12 +434,14 @@ export function createDottedBorder(options: FrameOptions): Group | null {
   }
 
   const group = new Group(objects, {
-    left: 0,
-    top: 0,
+    left: margin - dotRadius,
+    top: margin - dotRadius,
+    originX: 'left',
+    originY: 'top',
     selectable: true,
   });
 
-  return group;
+  return attachFrameMetadata(group, 'dotted-border');
 }
 
 /**

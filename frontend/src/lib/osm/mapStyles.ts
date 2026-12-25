@@ -17,7 +17,7 @@ export interface MapStyle {
   roadWidth: number; // Base stroke width in mm
   buildingStyle: 'outline' | 'crosshatch' | 'none';
   waterStyle: 'outline' | 'waves' | 'none';
-  simplification: number; // Douglas-Peucker tolerance
+  simplification: number; // Douglas-Peucker tolerance in mm
 }
 
 export const MAP_STYLE_PRESETS: MapStyle[] = [
@@ -36,7 +36,7 @@ export const MAP_STYLE_PRESETS: MapStyle[] = [
     roadWidth: 0.5,
     buildingStyle: 'none',
     waterStyle: 'none',
-    simplification: 0.0001,
+    simplification: 0.2,
   },
   {
     id: 'full_city',
@@ -53,7 +53,7 @@ export const MAP_STYLE_PRESETS: MapStyle[] = [
     roadWidth: 0.3,
     buildingStyle: 'outline',
     waterStyle: 'waves',
-    simplification: 0.00005,
+    simplification: 0.15,
   },
   {
     id: 'minimal',
@@ -70,7 +70,7 @@ export const MAP_STYLE_PRESETS: MapStyle[] = [
     roadWidth: 0.4,
     buildingStyle: 'none',
     waterStyle: 'outline',
-    simplification: 0.0002,
+    simplification: 0.4,
   },
   {
     id: 'artistic',
@@ -87,7 +87,7 @@ export const MAP_STYLE_PRESETS: MapStyle[] = [
     roadWidth: 0.25,
     buildingStyle: 'crosshatch',
     waterStyle: 'waves',
-    simplification: 0.00002,
+    simplification: 0.1,
   },
 ];
 

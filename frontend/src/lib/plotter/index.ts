@@ -1,7 +1,7 @@
 /**
  * Plotter module.
  *
- * High-level plotter service and utilities.
+ * High-level plotter service, SVG-to-plot utilities, and GRBL types.
  */
 
 export { PlotterService, getPlotterService } from './PlotterService';
@@ -15,8 +15,18 @@ export type {
 export {
   svgToPlotCommands,
   fabricCanvasToPlotCommands,
+  calculatePlotStats,
+  estimatePlotTime,
 } from './svgToCommands';
-export type { SvgToCommandsOptions } from './svgToCommands';
+export type { SvgToCommandsOptions, PlotStats } from './svgToCommands';
 
-// Re-export useful types from grbl
-export type { PlotCommand, PlotProgress, PlotState } from '../grbl';
+// Re-export useful GRBL types & helpers
+export { validatePlotBounds, DEFAULT_PEN_CONFIG } from '../grbl';
+export type {
+  PlotCommand,
+  PlotProgress,
+  PlotState,
+  PenConfig,
+  PenMode,
+  PlotBoundsValidation,
+} from '../grbl';
