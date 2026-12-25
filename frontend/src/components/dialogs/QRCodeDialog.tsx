@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { X, QrCode, Loader2 } from 'lucide-react';
 import { generateQRCode } from '../../lib/qrcode/qrcodeGenerator';
 
@@ -24,6 +24,16 @@ export function QRCodeDialog({ onClose, onSvgGenerated }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [previewSvg, setPreviewSvg] = useState<string | null>(null);
   const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
+
+  useEffect(() => {
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleEscape);
+    return () => window.removeEventListener('keydown', handleEscape);
+  }, [onClose]);
 
   const handleGenerate = async () => {
     if (!content.trim()) return;
@@ -52,13 +62,20 @@ export function QRCodeDialog({ onClose, onSvgGenerated }: Props) {
 
   return (
     <div className="dialog-overlay" onClick={onClose}>
-      <div className="dialog" style={{ maxWidth: 500 }} onClick={(e) => e.stopPropagation()}>
+      <div
+        className="dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="qrcode-dialog-title"
+        style={{ maxWidth: 500 }}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="dialog-header flex justify-between items-center">
-          <h2 className="dialog-title">
+          <h2 id="qrcode-dialog-title" className="dialog-title">
             <QrCode size={20} style={{ marginRight: 8, display: 'inline' }} />
             Generate QR Code
           </h2>
-          <button className="btn btn-icon" onClick={onClose}>
+          <button className="btn btn-icon" onClick={onClose} aria-label="Close">
             <X size={20} />
           </button>
         </div>

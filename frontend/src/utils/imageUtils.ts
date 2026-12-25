@@ -2,6 +2,17 @@
  * Image utilities for format detection and validation
  */
 
+const SUPPORTED_IMAGE_FORMATS = new Set([
+  'PNG',
+  'JPEG',
+  'JPG',
+  'WEBP',
+  'GIF',
+  'SVG',
+  'HEIC',
+  'HEIF',
+]);
+
 /**
  * Detect image format from file signature (magic bytes)
  */
@@ -12,20 +23,21 @@ export const detectImageFormat = async (file: File): Promise<string> => {
     reader.onload = (e) => {
       const arr = new Uint8Array(e.target?.result as ArrayBuffer);
 
-      // SVG signature: Check for XML/SVG tags (check first 200 bytes)
+      // SVG signature: Check for XML/SVG tags (check up to first 4096 bytes)
       try {
         const decoder = new TextDecoder('utf-8');
         const text = decoder.decode(arr).toLowerCase();
-        if (text.includes('<svg') || (text.includes('<?xml') && text.includes('<svg'))) {
+        if (text.includes('<svg')) {
           resolve('SVG');
           return;
         }
-      } catch (e) {
+      } catch {
         // Not text, continue with binary checks
       }
 
       // PNG signature: 89 50 4E 47 0D 0A 1A 0A
       if (
+        arr.length >= 8 &&
         arr[0] === 0x89 &&
         arr[1] === 0x50 &&
         arr[2] === 0x4e &&
@@ -40,19 +52,20 @@ export const detectImageFormat = async (file: File): Promise<string> => {
       }
 
       // JPEG signature: FF D8
-      if (arr[0] === 0xff && arr[1] === 0xd8) {
+      if (arr.length >= 2 && arr[0] === 0xff && arr[1] === 0xd8) {
         resolve('JPEG');
         return;
       }
 
       // GIF signature: 47 49 46
-      if (arr[0] === 0x47 && arr[1] === 0x49 && arr[2] === 0x46) {
+      if (arr.length >= 3 && arr[0] === 0x47 && arr[1] === 0x49 && arr[2] === 0x46) {
         resolve('GIF');
         return;
       }
 
       // WebP signature: RIFF....WEBP
       if (
+        arr.length >= 12 &&
         arr[0] === 0x52 &&
         arr[1] === 0x49 &&
         arr[2] === 0x46 &&
@@ -67,7 +80,13 @@ export const detectImageFormat = async (file: File): Promise<string> => {
       }
 
       // HEIC/HEIF signature: ftyp at offset 4
-      if (arr[4] === 0x66 && arr[5] === 0x74 && arr[6] === 0x79 && arr[7] === 0x70) {
+      if (
+        arr.length >= 12 &&
+        arr[4] === 0x66 &&
+        arr[5] === 0x74 &&
+        arr[6] === 0x79 &&
+        arr[7] === 0x70
+      ) {
         const brand = String.fromCharCode(arr[8], arr[9], arr[10], arr[11]);
         if (['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1'].includes(brand)) {
           resolve('HEIC');
@@ -75,15 +94,19 @@ export const detectImageFormat = async (file: File): Promise<string> => {
         }
       }
 
-      // Fallback to file extension
-      const ext = file.name.split('.').pop()?.toUpperCase();
-      resolve(ext || 'UNKNOWN');
+      // Fallback to file extension only if file has an explicit extension
+      const lastDot = file.name.lastIndexOf('.');
+      const ext =
+        lastDot > 0 && lastDot < file.name.length - 1
+          ? file.name.slice(lastDot + 1).toUpperCase()
+          : undefined;
+      resolve(ext && SUPPORTED_IMAGE_FORMATS.has(ext) ? ext : 'UNKNOWN');
     };
 
     reader.onerror = () => reject(new Error('Failed to read file'));
 
-    // Read first 200 bytes for format detection (increased for SVG detection)
-    reader.readAsArrayBuffer(file.slice(0, 200));
+    // Read up to first 4096 bytes for format detection (handles SVGs with long XML/metadata headers)
+    reader.readAsArrayBuffer(file.slice(0, 4096));
   });
 };
 
@@ -133,11 +156,11 @@ export const validateImageFile = async (
   try {
     const format = await detectImageFormat(file);
 
-    if (format === 'UNKNOWN') {
+    if (format === 'UNKNOWN' || !SUPPORTED_IMAGE_FORMATS.has(format.toUpperCase())) {
       return {
         valid: false,
-        format,
-        message: 'Unknown image format. Please use PNG, JPEG, WebP, GIF, or HEIC.',
+        format: 'UNKNOWN',
+        message: 'Unknown or unsupported image format. Please use PNG, JPEG, WebP, GIF, SVG, or HEIC.',
       };
     }
 

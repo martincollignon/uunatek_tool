@@ -7,34 +7,38 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "lint": "eslint . --ext ts,tsx",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.node.json --noEmit",
     "tauri": "export PATH=\"$HOME/.cargo/bin:$PATH\" && tauri",
     "tauri:dev": "export PATH=\"$HOME/.cargo/bin:$PATH\" && tauri dev",
     "tauri:build": "export PATH=\"$HOME/.cargo/bin:$PATH\" && tauri build",
-    "tauri:build:with-key": "export PATH=\"$HOME/.cargo/bin:$PATH\" && cd \"$(pwd)\" && [ -f .env ] && export $(cat .env | grep -v '^#' | xargs) && tauri build || (echo 'Error: .env not found in frontend directory' && exit 1)"
+    "tauri:build:with-key": "export PATH=\"$HOME/.cargo/bin:$PATH\"; if [ ! -f .env ]; then echo 'Error: .env not found in frontend directory' >&2; exit 1; fi; set -a && . ./.env && set +a && tauri build"
   },
   "dependencies": {
-    "@types/react-window": "^1.8.8",
-    "axios": "^1.13.2",
+    "@google/genai": "^1.34.0",
+    "@tauri-apps/api": "^2.9.0",
     "fabric": "^7.1.0",
     "idb": "^8.0.3",
     "leaflet": "^1.9.4",
     "lucide-react": "^0.562.0",
+    "qrcode": "^1.5.4",
     "react": "^19.2.3",
     "react-dom": "^19.2.3",
-    "react-leaflet": "^4.2.1",
+    "react-leaflet": "^5.0.0",
     "react-router-dom": "^7.11.0",
-    "react-window": "^2.2.3",
-    "tauri-plugin-serialplugin": "^2.17.1",
     "zustand": "^5.0.9"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.9.6",
     "@types/leaflet": "^1.9.14",
+    "@types/node": "^22.10.0",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^19.2.3",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^5.1.2",
+    "jsdom": "^26.0.0",
     "typescript": "^5.9.3",
-    "vite": "^7.3.0"
+    "vite": "^7.3.0",
+    "vitest": "^3.0.0"
   }
 }

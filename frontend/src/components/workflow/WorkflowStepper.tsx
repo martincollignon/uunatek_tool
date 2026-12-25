@@ -24,6 +24,8 @@ export function WorkflowStepper({ currentStep, isDoubleSided, includeEnvelope }:
       : []),
   ];
 
+  const isActivelyPlotting = currentStep.includes('plotting');
+
   const getStepStatus = (stepKey: string): 'completed' | 'current' | 'upcoming' => {
     const stepMapping: Record<string, WorkflowStep[]> = {
       side1: ['preview_side1', 'plotting_side1', 'confirm_side1'],
@@ -72,7 +74,11 @@ export function WorkflowStepper({ currentStep, isDoubleSided, includeEnvelope }:
               {status === 'completed' ? (
                 <Check size={16} />
               ) : status === 'current' ? (
-                <Loader2 size={16} className="animate-spin" />
+                isActivelyPlotting ? (
+                  <Loader2 size={16} className="animate-spin" />
+                ) : (
+                  <span>{index + 1}</span>
+                )
               ) : (
                 <Circle size={16} />
               )}

@@ -1,8 +1,8 @@
 /**
  * Plotter Store - Zustand store for plotter state management.
  *
- * This version uses the TypeScript serial layer instead of the Python backend API.
- * It can be used in both web (Web Serial API) and desktop (Tauri) environments.
+ * Bridges PlotterService events and actions cleanly into React components
+ * across desktop (Tauri native serial) and web (Web Serial API).
  */
 
 import { create } from 'zustand';
@@ -13,8 +13,15 @@ import {
   PlotterServiceState,
   PlotCommand,
   PlotProgress,
+  PenConfig,
+  PlotBoundsValidation,
 } from '../lib/plotter';
-import { SerialPortInfo, isSerialAvailable, getSerialSupportMessage } from '../lib/serial';
+import {
+  SerialPortInfo,
+  isSerialAvailable,
+  getSerialSupportMessage,
+  formatErrorMessage,
+} from '../lib/serial';
 
 interface PlotterState {
   // Connection state
@@ -26,6 +33,9 @@ interface PlotterState {
   // Plot state
   plotProgress: PlotProgress | null;
   isPlotting: boolean;
+
+  // Pen & speed configuration
+  penConfig: PenConfig;
 
   // Error state
   error: string | null;
@@ -39,7 +49,7 @@ interface PlotterState {
 
   // Actions
   initialize: () => void;
-  listPorts: () => Promise<void>;
+  listPorts: () => Promise<boolean>;
   connect: (port?: string) => Promise<void>;
   disconnect: () => Promise<void>;
   home: () => Promise<void>;
@@ -53,12 +63,18 @@ interface PlotterState {
   pausePlot: () => void;
   resumePlot: () => void;
   cancelPlot: () => void;
+  clearPlotProgress: () => void;
   clearError: () => void;
   setCanvasSize: (widthMm: number, heightMm: number) => void;
+  setPenConfig: (config: Partial<PenConfig>) => void;
+  validatePlotBounds: (
+    commands: PlotCommand[],
+    paperWidthMm?: number,
+    paperHeightMm?: number
+  ) => PlotBoundsValidation;
 }
 
 export const usePlotterStore = create<PlotterState>((set) => {
-  // Get singleton service instance
   const service = getPlotterService();
 
   return {
@@ -69,12 +85,12 @@ export const usePlotterStore = create<PlotterState>((set) => {
     isConnecting: false,
     plotProgress: null,
     isPlotting: false,
+    penConfig: service.getPenConfig(),
     error: null,
     isSerialSupported: isSerialAvailable(),
     serialSupportMessage: getSerialSupportMessage(),
     service,
 
-    // Initialize event handlers
     initialize: () => {
       service.setEventHandlers({
         onStateChange: (state) => {
@@ -85,14 +101,15 @@ export const usePlotterStore = create<PlotterState>((set) => {
           });
         },
         onStatusUpdate: (status) => {
-          set({ status });
+          set({ status: status.connected ? status : null });
         },
         onProgress: (progress) => {
           set({ plotProgress: progress });
         },
         onError: (err) => {
-          console.error('[PlotterStore] Error:', err.message);
-          set({ error: err.message });
+          const message = formatErrorMessage(err, 'Plotter error');
+          console.error('[PlotterStore] Error:', message);
+          set({ error: message });
         },
         onDisconnect: () => {
           set({
@@ -108,10 +125,12 @@ export const usePlotterStore = create<PlotterState>((set) => {
     listPorts: async () => {
       try {
         const ports = await service.listPorts();
-        set({ availablePorts: ports, error: null });
+        set({ availablePorts: ports });
+        return true;
       } catch (err) {
-        const errorMessage = err instanceof Error ? err.message : String(err);
+        const errorMessage = formatErrorMessage(err, 'Failed to list serial ports');
         set({ error: `Failed to list ports: ${errorMessage}` });
+        return false;
       }
     },
 
@@ -125,21 +144,14 @@ export const usePlotterStore = create<PlotterState>((set) => {
           isConnecting: false,
         });
       } catch (err) {
-        // Extract detailed error information
-        let errorMsg = 'Failed to connect';
-        if (err && typeof err === 'object') {
-          if ('detail' in err && err.detail) {
-            errorMsg = String(err.detail);
-          } else if ('message' in err && err.message) {
-            errorMsg = String(err.message);
-          }
-        } else if (err instanceof Error) {
-          errorMsg = err.message;
-        }
+        const errorMsg = formatErrorMessage(err, 'Failed to connect to plotter');
         set({
           error: errorMsg,
           isConnecting: false,
+          status: service.status.connected ? service.status : null,
+          serviceState: service.state,
         });
+        throw err;
       }
     },
 
@@ -150,9 +162,13 @@ export const usePlotterStore = create<PlotterState>((set) => {
           status: null,
           serviceState: 'disconnected',
           plotProgress: null,
+          isPlotting: false,
+          isConnecting: false,
         });
       } catch (err) {
-        set({ error: err instanceof Error ? err.message : 'Failed to disconnect' });
+        const errorMsg = formatErrorMessage(err, 'Failed to disconnect');
+        set({ error: errorMsg });
+        throw err;
       }
     },
 
@@ -161,7 +177,9 @@ export const usePlotterStore = create<PlotterState>((set) => {
         await service.home();
         set({ error: null });
       } catch (err) {
-        set({ error: err instanceof Error ? err.message : 'Failed to home' });
+        const errorMsg = formatErrorMessage(err, 'Failed to home plotter');
+        set({ error: errorMsg });
+        throw err;
       }
     },
 
@@ -170,7 +188,9 @@ export const usePlotterStore = create<PlotterState>((set) => {
         await service.penUp();
         set({ error: null });
       } catch (err) {
-        set({ error: err instanceof Error ? err.message : 'Failed to raise pen' });
+        const errorMsg = formatErrorMessage(err, 'Failed to raise pen');
+        set({ error: errorMsg });
+        throw err;
       }
     },
 
@@ -179,7 +199,9 @@ export const usePlotterStore = create<PlotterState>((set) => {
         await service.penDown();
         set({ error: null });
       } catch (err) {
-        set({ error: err instanceof Error ? err.message : 'Failed to lower pen' });
+        const errorMsg = formatErrorMessage(err, 'Failed to lower pen');
+        set({ error: errorMsg });
+        throw err;
       }
     },
 
@@ -188,7 +210,9 @@ export const usePlotterStore = create<PlotterState>((set) => {
         await service.enableMotors();
         set({ error: null });
       } catch (err) {
-        set({ error: err instanceof Error ? err.message : 'Failed to enable motors' });
+        const errorMsg = formatErrorMessage(err, 'Failed to enable motors');
+        set({ error: errorMsg });
+        throw err;
       }
     },
 
@@ -197,7 +221,9 @@ export const usePlotterStore = create<PlotterState>((set) => {
         await service.disableMotors();
         set({ error: null });
       } catch (err) {
-        set({ error: err instanceof Error ? err.message : 'Failed to disable motors' });
+        const errorMsg = formatErrorMessage(err, 'Failed to disable motors');
+        set({ error: errorMsg });
+        throw err;
       }
     },
 
@@ -206,7 +232,9 @@ export const usePlotterStore = create<PlotterState>((set) => {
         await service.moveTo(x, y, feedRate);
         set({ error: null });
       } catch (err) {
-        set({ error: err instanceof Error ? err.message : 'Failed to move' });
+        const errorMsg = formatErrorMessage(err, 'Failed to move plotter');
+        set({ error: errorMsg });
+        throw err;
       }
     },
 
@@ -216,25 +244,36 @@ export const usePlotterStore = create<PlotterState>((set) => {
         set({
           plotProgress: null,
           isPlotting: false,
+          status: service.status.connected ? service.status : null,
+          serviceState: service.state,
           error: null,
         });
       } catch (err) {
-        set({ error: err instanceof Error ? err.message : 'Failed to stop' });
+        const errorMsg = formatErrorMessage(err, 'Emergency stop failed');
+        set({ error: errorMsg, isPlotting: false });
+        throw err;
       }
     },
 
     startPlot: async (commands: PlotCommand[], side: string = 'front') => {
-      set({ error: null, isPlotting: true });
+      set({ error: null, plotProgress: null, isPlotting: true });
       try {
         const result = await service.startPlot(commands, side);
-        set({ isPlotting: false });
+        set({
+          isPlotting: false,
+          serviceState: service.state,
+          status: service.status.connected ? service.status : null,
+        });
         return result;
       } catch (err) {
+        const errorMsg = formatErrorMessage(err, 'Plot execution failed');
         set({
-          error: err instanceof Error ? err.message : 'Plot failed',
+          error: errorMsg,
           isPlotting: false,
+          serviceState: service.state,
+          status: service.status.connected ? service.status : null,
         });
-        return false;
+        throw err;
       }
     },
 
@@ -248,7 +287,11 @@ export const usePlotterStore = create<PlotterState>((set) => {
 
     cancelPlot: () => {
       service.cancelPlot();
-      set({ plotProgress: null, isPlotting: false });
+      set({ isPlotting: false });
+    },
+
+    clearPlotProgress: () => {
+      set({ plotProgress: null });
     },
 
     clearError: () => {
@@ -258,16 +301,18 @@ export const usePlotterStore = create<PlotterState>((set) => {
     setCanvasSize: (widthMm: number, heightMm: number) => {
       service.setCanvasSize(widthMm, heightMm);
     },
+
+    setPenConfig: (config: Partial<PenConfig>) => {
+      service.setPenConfig(config);
+      set({ penConfig: service.getPenConfig() });
+    },
+
+    validatePlotBounds: (
+      commands: PlotCommand[],
+      paperWidthMm?: number,
+      paperHeightMm?: number
+    ) => {
+      return service.validatePlotBounds(commands, paperWidthMm, paperHeightMm);
+    },
   };
 });
-
-// Initialize the store on first import
-// This sets up the event handlers
-// DISABLED: This was causing the app to freeze on launch
-// The initialize() will be called manually when needed
-// if (typeof window !== 'undefined') {
-//   // Only run in browser environment
-//   setTimeout(() => {
-//     usePlotterStore.getState().initialize();
-//   }, 0);
-// }

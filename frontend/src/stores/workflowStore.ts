@@ -16,6 +16,7 @@ interface WorkflowState {
   setStep: (step: WorkflowStep) => void;
   confirmStep: () => void;
   cancelWorkflow: () => void;
+  reset: () => void;
   resetWorkflow: () => void;
   loadWorkflow: (projectId: string) => void;
   saveWorkflow: (projectId: string) => void;
@@ -89,9 +90,18 @@ export const useWorkflowStore = create<WorkflowState>()(
         set({ currentStep: 'editing' });
       },
 
+      reset: () => {
+        set({
+          currentStep: 'preview_side1',
+          side1Completed: false,
+          side2Completed: false,
+          envelopeCompleted: false,
+        });
+      },
+
       resetWorkflow: () => {
         set({
-          currentStep: 'idle',
+          currentStep: 'preview_side1',
           projectId: null,
           isDoubleSided: false,
           hasEnvelope: false,
@@ -106,7 +116,7 @@ export const useWorkflowStore = create<WorkflowState>()(
         if (state.projectId !== projectId) {
           set({
             projectId,
-            currentStep: 'idle',
+            currentStep: 'preview_side1',
             side1Completed: false,
             side2Completed: false,
             envelopeCompleted: false,

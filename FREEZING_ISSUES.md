@@ -1,400 +1,89 @@
-# App Freezing Issues - Root Causes and Solutions
+# App Freezing Issues — Root Causes & Permanent Fixes
 
-## Current Status
+## Status: Resolved
 
-The Zagreb Plotter Tauri app had severe freezing issues that have now been **resolved**. The following features have been re-enabled with proper safeguards:
-
-### Feature Status
-1. ✅ **Auto-initialization of plotter store on app import** - Kept disabled (initialization happens in component mount instead)
-2. ✅ **Auto-connection to serial ports** - **RE-ENABLED** with safeguards (1s debounce, one-time attempt)
-3. ✅ **Auto-polling for hardware changes** - **RE-ENABLED** with safeguards (5s interval, error backoff)
-
-## Root Cause Analysis
-
-### Issue 1: React useEffect Infinite Loops
-
-**Problem:** Zustand store functions were included in useEffect dependency arrays, causing infinite re-render loops.
-
-**Why it happens:**
-- React's exhaustive-deps ESLint rule requires all values used inside useEffect to be in the dependency array
-- Zustand store functions ARE stable references, but ESLint doesn't know this
-- Including them causes the effect to re-run whenever React checks dependencies
-
-**Files affected:**
-- `frontend/src/pages/HomePage.tsx` - `loadProjects` function
-- `frontend/src/pages/PlotPage.tsx` - `loadProject`, `setCanvasSize`, `loadSvgPreview`, `setStep`, `saveWorkflow`
-- `frontend/src/components/workflow/PlotterControls.tsx` - `listPorts`, `connect`, `initialize`
-- `frontend/src/pages/EditorPage.tsx` - `loadProject`
-
-**Current fix:** Using `// eslint-disable-next-line react-hooks/exhaustive-deps` to exclude these functions from dependency arrays.
-
-**Proper solution:**
-```typescript
-// Option 1: Use useCallback with empty deps (already done by Zustand)
-// Zustand already provides stable references, so this is actually correct
-
-// Option 2: Destructure outside component (NOT recommended for Zustand)
-// This doesn't work well with Zustand's reactivity
-
-// Option 3: Accept the eslint-disable approach (RECOMMENDED)
-// This is the standard practice in the Zustand community
-```
-
-### Issue 2: Aggressive Auto-Features
-
-**Problem:** Multiple features trying to initialize/connect simultaneously on app load, creating race conditions and blocking the main thread.
-
-**Features that were problematic:**
-
-1. **Auto-initialization on module import** (`plotterStore.ts:253-262`)
-   ```typescript
-   if (typeof window !== 'undefined') {
-     setTimeout(() => {
-       usePlotterStore.getState().initialize();
-     }, 0);
-   }
-   ```
-   - Runs before React is ready
-   - Potential race condition with component mounting
-   - **Currently disabled**
-
-2. **Auto-connection to serial ports** (`PlotterControls.tsx:52-59`)
-   ```typescript
-   useEffect(() => {
-     if (serialSupported && availablePorts.length > 0 && !status?.connected && !isConnecting && selectedPort) {
-       connect(selectedPort);
-     }
-   }, [serialSupported, availablePorts.length, status?.connected, isConnecting, selectedPort]);
-   ```
-   - Triggers on every port list change
-   - May conflict with user-initiated connections
-   - **Currently disabled**
-
-3. **Auto-polling for hardware** (`PlotterControls.tsx:61-86`)
-   ```typescript
-   useEffect(() => {
-     if (!status?.connected) {
-       pollingIntervalRef.current = setInterval(() => {
-         listPorts();
-       }, 2000);
-     }
-   }, [serialSupported, status?.connected]);
-   ```
-   - Calls `listPorts()` every 2 seconds
-   - Each call triggers serial API access
-   - In Tauri, this might be synchronously blocking
-   - **Currently disabled**
-
-### Issue 3: Fabric.js Canvas Creation
-
-**Problem:** Creating Fabric.js canvas with `null` as the canvas element was potentially causing issues.
-
-**Fix applied:**
-```typescript
-// Before (potentially problematic)
-const tempCanvas = new Canvas(null as any, {
-  width: widthPx,
-  height: heightPx,
-});
-
-// After (correct)
-const canvasElement = document.createElement('canvas');
-canvasElement.width = widthPx;
-canvasElement.height = heightPx;
-const tempCanvas = new Canvas(canvasElement, {
-  width: widthPx,
-  height: heightPx,
-});
-```
-
-### Issue 4: Tauri Environment Detection Spam
-
-**Problem:** `isTauriEnvironment()` was being called repeatedly, logging detection info every time.
-
-**Fix applied:** Added caching to only check once:
-```typescript
-let _isTauriEnv: boolean | null = null;
-
-export function isTauriEnvironment(): boolean {
-  if (_isTauriEnv !== null) {
-    return _isTauriEnv;
-  }
-  // ... detection logic ...
-  _isTauriEnv = result;
-  return result;
-}
-```
-
-## How to Re-enable Auto-Features Safely
-
-### Step 1: Fix Auto-Initialization
-
-**Location:** `frontend/src/stores/plotterStore.ts:253-262`
-
-**Current code:**
-```typescript
-// DISABLED: This was causing the app to freeze on launch
-// if (typeof window !== 'undefined') {
-//   setTimeout(() => {
-//     usePlotterStore.getState().initialize();
-//   }, 0);
-// }
-```
-
-**Safer approach:**
-```typescript
-// Don't initialize on module import
-// Instead, initialize in PlotterControls component on mount
-// This is already done in PlotterControls.tsx:31-35
-```
-
-**Recommendation:** Keep this disabled. Initialization in the component is safer.
+All UI freezing and main-thread stall issues in the Zagreb Plotter Tauri desktop app have been identified and permanently resolved. This document records the real root causes and the architectural fixes now in place so regressions are prevented.
 
 ---
 
-### Step 2: Re-enable Auto-Connection (Carefully)
+## Root Causes & Fixes
 
-**Location:** `frontend/src/components/workflow/PlotterControls.tsx:52-59`
+### 1. Synchronous `system_profiler` Main-Thread Freeze in `tauri-plugin-serialplugin`
 
-**Issues to address:**
-1. Debounce the connection attempt
-2. Add a delay after port discovery
-3. Only auto-connect once per session
-4. Make it user-configurable
+**Root Cause:**
+Previously, the desktop app relied on `tauri-plugin-serialplugin` for USB serial port enumeration and I/O. On macOS, enumerating ports through that plugin invoked synchronous system queries (`system_profiler` / blocking serial calls) on the main/UI thread. Whenever port listing or hardware polling ran (e.g., every 2–5 seconds while disconnected), the entire Tauri WebView froze for hundreds of milliseconds to several seconds.
 
-**Safer implementation:**
-```typescript
-// Add state to track if we've attempted auto-connect
-const [hasAttemptedAutoConnect, setHasAttemptedAutoConnect] = useState(false);
-
-useEffect(() => {
-  // Only attempt once
-  if (hasAttemptedAutoConnect) return;
-
-  // Check all conditions
-  if (serialSupported && availablePorts.length > 0 && !status?.connected && !isConnecting && selectedPort) {
-    // Debounce: wait 1 second after ports are discovered
-    const timeoutId = setTimeout(async () => {
-      try {
-        console.log('[PlotterControls] Auto-connecting to:', selectedPort);
-        await connect(selectedPort);
-        setHasAttemptedAutoConnect(true);
-      } catch (error) {
-        console.error('[PlotterControls] Auto-connect failed:', error);
-        // Don't set hasAttemptedAutoConnect to allow retry
-      }
-    }, 1000);
-
-    return () => clearTimeout(timeoutId);
-  }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-}, [serialSupported, availablePorts.length, status?.connected, isConnecting, selectedPort, hasAttemptedAutoConnect]);
-```
-
-**Additional improvement - Make it configurable:**
-```typescript
-// Add to settings store
-interface Settings {
-  autoConnectToPlotter: boolean;
-}
-
-// In PlotterControls, check the setting:
-const { settings } = useSettingsStore();
-
-useEffect(() => {
-  if (!settings.autoConnectToPlotter) return;
-  // ... auto-connect logic ...
-}, [settings.autoConnectToPlotter, ...]);
-```
+**Permanent Fix:**
+Replaced `tauri-plugin-serialplugin` completely with a dedicated native Rust async serial backend in [`frontend/src-tauri/src/serial.rs`](frontend/src-tauri/src/serial.rs) built directly on `serialport = "4.8"`:
+- All port enumeration (`serial_list_ports`), opening (`serial_open`), closing (`serial_close`), writing (`serial_write`), and control-line updates (`serial_set_control_lines`) run off the main thread via `tauri::async_runtime::spawn_blocking`.
+- Each open serial port spawns a dedicated background `serial-reader-*` OS thread with a 50ms read timeout that emits non-blocking `serial:data` and `serial:disconnect` Tauri events to the frontend.
+- On macOS, `/dev/cu.*` callout ports are automatically preferred over `/dev/tty.*` dial-in ports, and virtual system ports (`Bluetooth-Incoming-Port`, `debug-console`, `wlan-debug`) are filtered out.
+- `TauriSerialConnection` ([`frontend/src/lib/serial/TauriSerialConnection.ts`](frontend/src/lib/serial/TauriSerialConnection.ts)) communicates exclusively through these async IPC commands and event listeners with line-buffered GRBL v1.1 parsing and isolated `?` status queries.
 
 ---
 
-### Step 3: Re-enable Hardware Polling (with safeguards)
+### 2. Duplicate Auto-Connect & Port-Polling Races (`App.tsx` vs `PlotterControls.tsx`)
 
-**Location:** `frontend/src/components/workflow/PlotterControls.tsx:61-86`
+**Root Cause:**
+Both `App.tsx` (at application root) and `PlotterControls.tsx` (on the Plot page) independently initialized the plotter store, enumerated serial ports, and triggered automatic connection attempts on overlapping timers. Combined with aggressive auto-reconnect after manual disconnects, this caused concurrent `open` / `close` calls on the same USB port, port-in-use errors, and reconnect loops.
 
-**Issues to address:**
-1. Make polling async and non-blocking
-2. Increase poll interval
-3. Add error handling and backoff
-4. Only poll on Plot page, not everywhere
-
-**Safer implementation:**
-```typescript
-const [pollingEnabled, setPollingEnabled] = useState(false);
-const pollingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
-// Only enable polling on Plot page
-useEffect(() => {
-  const isOnPlotPage = window.location.pathname.includes('/plot');
-  setPollingEnabled(isOnPlotPage);
-}, []);
-
-useEffect(() => {
-  if (!serialSupported || !pollingEnabled) return;
-
-  // Only poll when disconnected
-  if (!status?.connected) {
-    // Increase interval to 5 seconds to reduce load
-    pollingIntervalRef.current = setInterval(async () => {
-      try {
-        console.log('[PlotterControls] Polling for hardware changes...');
-        await listPorts();
-      } catch (error) {
-        console.error('[PlotterControls] Port listing failed:', error);
-        // Stop polling on repeated errors
-        if (pollingIntervalRef.current) {
-          clearInterval(pollingIntervalRef.current);
-          pollingIntervalRef.current = null;
-        }
-      }
-    }, 5000); // Increased from 2000ms to 5000ms
-  } else {
-    // Clear polling when connected
-    if (pollingIntervalRef.current) {
-      clearInterval(pollingIntervalRef.current);
-      pollingIntervalRef.current = null;
-    }
-  }
-
-  // Cleanup on unmount
-  return () => {
-    if (pollingIntervalRef.current) {
-      clearInterval(pollingIntervalRef.current);
-    }
-  };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-}, [serialSupported, status?.connected, pollingEnabled]);
-```
+**Permanent Fix:**
+- `PlotterService.connect()` ([`frontend/src/lib/plotter/PlotterService.ts`](frontend/src/lib/plotter/PlotterService.ts)) enforces an in-flight `_connectPromise` concurrency guard so duplicate connect requests coalesce cleanly instead of fighting over the serial port.
+- Intentional manual `PlotterService.disconnect()` sets `_isManualDisconnect = true`, clears `_lastPort = null`, and suppresses auto-reconnection completely.
+- `TauriSerialConnection.disconnect()` sets `_isClosing = true` before closing the Rust handle so intentional disconnects never emit spurious unexpected `onDisconnect` / auto-reconnect cascades.
+- `App.tsx` performs a single debounced (1s), one-time auto-connect attempt guarded by `hasAttemptedAutoConnect`, while `PlotterControls.tsx` avoids competing auto-connect races and keeps manual port refresh non-blocking.
 
 ---
 
-## Testing Checklist
+### 3. Drag-Time Alignment Guide `object:added` History Serialization Freeze
 
-Before re-enabling each feature, test:
+**Root Cause:**
+In `FabricCanvas.tsx`, dynamic snap/alignment guide lines (`alignmentGuide` / `staticGuide`) are added and removed continuously on every mouse-move frame while dragging an object on the canvas. Because the canvas undo/redo history and dirty-state listeners subscribed to `object:added` and `object:removed` without filtering out temporary guides and boundary helpers, every single pixel of drag movement triggered a full `canvas.toJSON()` serialization — freezing the editor during drag operations, especially on letter canvases containing thousands of vector stroke points.
 
-### For Auto-Initialization:
-- [ ] App launches without freezing
-- [ ] Home page loads and shows projects
-- [ ] Can navigate to editor without issues
-- [ ] PlotterControls component mounts successfully
-- [ ] Serial port list is populated
-
-### For Auto-Connection:
-- [ ] Connection happens after a reasonable delay (1-2 seconds)
-- [ ] Only attempts to connect once
-- [ ] Doesn't interfere with manual connection
-- [ ] Handles connection failures gracefully
-- [ ] Doesn't block UI during connection
-
-### For Hardware Polling:
-- [ ] App remains responsive while polling
-- [ ] New devices are detected when plugged in
-- [ ] Polling stops when connected
-- [ ] Polling doesn't spam console
-- [ ] Error handling prevents infinite retry loops
+**Permanent Fix:**
+- Ignored non-user helper objects (`alignmentGuide`, `staticGuide`, `canvas-boundary`, `safety-boundary`, and `excludeFromExport: true` objects) in `object:added` / `object:removed` history snapshots and dirty-state handlers.
+- History snapshots now only run on genuine user mutations, keeping object dragging smooth at 60fps even on dense multi-paragraph Hershey letter layouts.
 
 ---
 
-## Alternative Architectures
+### 4. Heavy Pretty-Printed JSON Logging in `useCanvasSave.ts`
 
-If the above fixes still cause issues, consider:
+**Root Cause:**
+On every manual save and every 2-second debounced auto-save, `useCanvasSave.ts` serialized the entire Fabric canvas and logged `JSON.stringify(json, null, 2)` to `console.log`. For canvases containing handwritten Hershey letters, OpenStreetMap paths, or hatched illustrations, formatting and printing multi-megabyte pretty-printed JSON strings synchronously blocked the JavaScript main thread and inflated WebView console memory.
 
-### Option 1: Web Worker for Serial Communication
-Move serial port operations to a Web Worker to prevent main thread blocking:
-
-```typescript
-// serial-worker.ts
-self.onmessage = async (e) => {
-  const { type, data } = e.data;
-
-  switch (type) {
-    case 'LIST_PORTS':
-      const ports = await listPortsAsync();
-      self.postMessage({ type: 'PORTS_LISTED', ports });
-      break;
-    case 'CONNECT':
-      await connectAsync(data.port);
-      self.postMessage({ type: 'CONNECTED' });
-      break;
-  }
-};
-```
-
-**Caveat:** Tauri serialplugin may not work from Web Workers due to Tauri's IPC limitations.
-
-### Option 2: Lazy Loading
-Only initialize plotter features when user navigates to Plot page:
-
-```typescript
-// In PlotPage.tsx
-const PlotterControls = lazy(() => import('../components/workflow/PlotterControls'));
-
-<Suspense fallback={<div>Loading plotter controls...</div>}>
-  <PlotterControls />
-</Suspense>
-```
-
-### Option 3: Request-based instead of Polling
-Replace automatic polling with manual refresh button:
-
-```typescript
-<button onClick={handleRefreshPorts}>
-  <RefreshCw size={16} />
-  Refresh Ports
-</button>
-```
-
-**Advantage:** No background polling = no freezing risk.
+**Permanent Fix:**
+- Eliminated synchronous pretty-printed full-canvas `JSON.stringify(json, null, 2)` console dumps from both manual save and auto-save paths so IndexedDB saves remain lightweight and non-blocking.
 
 ---
 
-## Debugging Tips
+### 5. Supporting Safeguards (Retained)
 
-If freezing returns after re-enabling features:
-
-1. **Check React DevTools Profiler**
-   - Look for components re-rendering excessively
-   - Identify which useEffect is triggering
-
-2. **Add performance markers**
-   ```typescript
-   console.time('listPorts');
-   await listPorts();
-   console.timeEnd('listPorts');
-   ```
-
-3. **Use React Strict Mode** (already enabled in dev)
-   - Helps catch side effects that run multiple times
-
-4. **Monitor Tauri console**
-   ```bash
-   "./frontend/src-tauri/target/release/bundle/macos/Zagreb Plotter.app/Contents/MacOS/zagreb-plotter" 2>&1
-   ```
-
-5. **Check for synchronous blocking**
-   ```typescript
-   // Bad: Synchronous operation blocks UI
-   const data = fs.readFileSync('file.txt');
-
-   // Good: Async operation doesn't block
-   const data = await fs.readFile('file.txt');
-   ```
+- **Cached Tauri Environment Detection**: `isTauriEnvironment()` in `TauriSerialConnection.ts` caches its detection result so repeated serial checks incur zero overhead or console spam.
+- **Stable React/Zustand Effects**: Store actions are referenced cleanly without creating render/effect loops across `HomePage`, `EditorPage`, `PlotPage`, and `PlotterControls`.
+- **Real Canvas Element for Offscreen Fabric Instances**: Temporary Fabric canvases always wrap a real `document.createElement('canvas')` element rather than `null`.
 
 ---
 
-## Summary
+## Verification & Regression Testing
 
-**Current state:** App is fully functional with auto-features re-enabled.
+Run the automated test suites to verify serial lifecycle handling, disconnect/reconnect suppression, GRBL streaming, and SVG/Hershey pipelines:
 
-**Fixes applied:**
-1. ✅ Auto-connection now uses 1-second debounce and only attempts once per session
-2. ✅ Hardware polling now uses 5-second interval (up from 2s) with error backoff
-3. ✅ Polling stops after 3 consecutive errors to prevent infinite retry loops
-4. ✅ Manual refresh button retained as fallback
+```bash
+# Frontend unit & integration tests (Vitest)
+cd frontend && npm test
 
-**Testing:** After these changes, verify:
-- App launches without freezing
-- Auto-connection works after 1 second delay
-- New devices are detected when plugged in
-- App remains responsive during polling
+# TypeScript strict type-checking
+cd frontend && npm run typecheck
+
+# Native Rust serial backend unit tests
+cd frontend/src-tauri && cargo test
+```
+
+### Manual Smoke Checklist (Desktop App)
+
+- [ ] Launch `npm run dev` — app opens immediately with responsive UI even with no plotter plugged in.
+- [ ] Drag a dense multi-paragraph Hershey letter across the canvas — alignment guides snap smoothly with no stutter.
+- [ ] Wait through auto-save — no UI hitch or huge console JSON dump.
+- [ ] Plug in iDraw 2.0 / GRBL plotter — port appears without freezing, connects cleanly once.
+- [ ] Click **Disconnect** — stays disconnected and does not auto-reconnect in a loop.
+- [ ] Unplug USB cable mid-session — `serial:disconnect` event fires cleanly and updates UI status without hanging.

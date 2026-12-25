@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -57,19 +57,28 @@ function getSeverityIcon(severity: ErrorSeverity) {
       return AlertTriangle;
     case 'info':
       return Info;
+    default:
+      return AlertCircle;
   }
 }
 
 export function ErrorAlert({ error, onRecoveryAction, onDismiss }: Props) {
-  const [isExpanded, setIsExpanded] = useState(error.severity === 'critical' || error.severity === 'error');
+  const [isExpanded, setIsExpanded] = useState(
+    error.severity === 'critical' || error.severity === 'error'
+  );
 
-  const colors = SEVERITY_COLORS[error.severity];
+  useEffect(() => {
+    setIsExpanded(error.severity === 'critical' || error.severity === 'error');
+  }, [error]);
+
+  const colors = SEVERITY_COLORS[error.severity] ?? SEVERITY_COLORS.error;
   const SeverityIcon = getSeverityIcon(error.severity);
   const CategoryIcon = getCategoryIcon(error.category);
 
   return (
     <div
       className="error-alert"
+      role="alert"
       style={{
         background: colors.bg,
         border: `1px solid ${colors.border}`,
@@ -155,6 +164,7 @@ export function ErrorAlert({ error, onRecoveryAction, onDismiss }: Props) {
           <button
             className="btn btn-icon"
             onClick={onDismiss}
+            aria-label="Dismiss error"
             style={{ marginTop: -4, marginRight: -4 }}
           >
             <XCircle size={16} />

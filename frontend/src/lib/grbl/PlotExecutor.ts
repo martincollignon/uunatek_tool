@@ -1,16 +1,19 @@
 /**
- * Plot execution engine for GRBL-based plotters.
+ * Plot execution engine for GRBL v1.1 plotters.
  *
- * Converts plot commands to GRBL G-code and sends them to the plotter.
- * Port of Python backend/core/plotter/executor.py to TypeScript.
+ * Handles coordinate validation, homing, character-counting G-code streaming,
+ * real-time feed hold / cycle start / abort, and physical idle verification.
  */
 
+import { formatErrorMessage } from '../serial/types';
 import { GRBLCommands } from './GRBLCommands';
 import {
   PlotCommand,
   PlotProgress,
+  PlotBoundsValidation,
   PAPER_CONFIGS,
   PaperConfig,
+  MACHINE_LIMITS,
 } from './types';
 
 /** Progress callback function type */
@@ -24,11 +27,131 @@ export interface ExecuteOptions {
   onProgress?: ProgressCallback;
 }
 
+const STATUS_POLL_INTERVAL_MS = 500;
+
 /**
- * Execute plot commands on the GRBL-based plotter.
- *
- * Converts PlotCommand objects to GRBL G-code commands and handles
- * motion planning, speed control, and progress reporting.
+ * Resolve paper origin configuration for given canvas dimensions.
+ * Papers are placed flush against the back-right corner of the bed (290, 0).
+ */
+function resolvePaperConfig(widthMm: number, heightMm: number): PaperConfig {
+  if (widthMm === 210 && heightMm === 297) {
+    return PAPER_CONFIGS.A4;
+  }
+  if (widthMm === 297 && heightMm === 420) {
+    return PAPER_CONFIGS.A3;
+  }
+
+  return {
+    name: 'Custom',
+    width: widthMm,
+    height: heightMm,
+    topRightX: 290.0,
+    topRightY: 0.0,
+  };
+}
+
+/**
+ * Validate that all plot commands fall within the plotter's physical machine bounds
+ * and within the selected paper area.
+ */
+export function validatePlotBounds(
+  commands: PlotCommand[],
+  paperWidthMm: number,
+  paperHeightMm: number
+): PlotBoundsValidation {
+  const paperConfig = resolvePaperConfig(paperWidthMm, paperHeightMm);
+  const warnings: string[] = [];
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let outOfBoundsCount = 0;
+  let outsidePaperCount = 0;
+  let coordinateCount = 0;
+
+  if (paperWidthMm > MACHINE_LIMITS.MAX_X_MM - MACHINE_LIMITS.MIN_X_MM) {
+    warnings.push(
+      `Paper width (${paperWidthMm}mm) exceeds plotter X travel (${MACHINE_LIMITS.MAX_X_MM - MACHINE_LIMITS.MIN_X_MM}mm).`
+    );
+  }
+  if (paperHeightMm > Math.abs(MACHINE_LIMITS.MIN_Y_MM)) {
+    warnings.push(
+      `Paper height (${paperHeightMm}mm) exceeds plotter Y travel (${Math.abs(MACHINE_LIMITS.MIN_Y_MM)}mm).`
+    );
+  }
+
+  for (const cmd of commands) {
+    if ((cmd.type !== 'move' && cmd.type !== 'line') || cmd.x === undefined || cmd.y === undefined) {
+      continue;
+    }
+
+    if (!Number.isFinite(cmd.x) || !Number.isFinite(cmd.y)) {
+      outOfBoundsCount++;
+      continue;
+    }
+
+    coordinateCount++;
+
+    // Transform SVG (top-left origin, +X right, +Y down) -> machine coords (back-left origin, +X right, -Y front)
+    const machineX = paperConfig.topRightX + (cmd.x - paperWidthMm);
+    const machineY = paperConfig.topRightY - cmd.y;
+
+    if (machineX < minX) minX = machineX;
+    if (machineX > maxX) maxX = machineX;
+    if (machineY < minY) minY = machineY;
+    if (machineY > maxY) maxY = machineY;
+
+    const exceedsMachine =
+      machineX < MACHINE_LIMITS.MIN_X_MM - 0.01 ||
+      machineX > MACHINE_LIMITS.MAX_X_MM + 0.01 ||
+      machineY < MACHINE_LIMITS.MIN_Y_MM - 0.01 ||
+      machineY > MACHINE_LIMITS.MAX_Y_MM + 0.01;
+
+    if (exceedsMachine) {
+      outOfBoundsCount++;
+    } else if (
+      cmd.x < -0.5 ||
+      cmd.x > paperWidthMm + 0.5 ||
+      cmd.y < -0.5 ||
+      cmd.y > paperHeightMm + 0.5
+    ) {
+      outsidePaperCount++;
+    }
+  }
+
+  if (coordinateCount === 0) {
+    minX = 0;
+    maxX = 0;
+    minY = 0;
+    maxY = 0;
+    warnings.push('No movement coordinates found in plot commands.');
+  } else {
+    if (outOfBoundsCount > 0) {
+      warnings.push(
+        `${outOfBoundsCount} stroke point(s) exceed physical plotter limits (X: [${MACHINE_LIMITS.MIN_X_MM}, ${MACHINE_LIMITS.MAX_X_MM}]mm, Y: [${MACHINE_LIMITS.MIN_Y_MM}, ${MACHINE_LIMITS.MAX_Y_MM}]mm). Measured range: X [${minX.toFixed(1)}, ${maxX.toFixed(1)}]mm, Y [${minY.toFixed(1)}, ${maxY.toFixed(1)}]mm.`
+      );
+    }
+    if (outsidePaperCount > 0) {
+      warnings.push(
+        `${outsidePaperCount} point(s) fall outside the ${paperWidthMm}×${paperHeightMm}mm paper dimensions.`
+      );
+    }
+  }
+
+  return {
+    valid: outOfBoundsCount === 0,
+    outOfBoundsCount,
+    minX,
+    maxX,
+    minY,
+    maxY,
+    warnings,
+  };
+}
+
+/**
+ * Execute plot commands on a GRBL v1.1 plotter.
  */
 export class PlotExecutor {
   private _cmd: GRBLCommands;
@@ -37,30 +160,30 @@ export class PlotExecutor {
   private _canvasWidthMm: number;
   private _canvasHeightMm: number;
 
-  // Speed settings (mm/s)
-  private _penDownSpeed: number = 33.3;   // ~2000 mm/min for drawing
+  // Optional speed override (mm/s); null defers to GRBLCommands penConfig.drawSpeed
+  private _penDownSpeedOverrideMmS: number | null = null;
 
-  // Current state
-  private _currentX: number = 0;  // mm (machine coordinates)
-  private _currentY: number = 0;  // mm (machine coordinates)
+  // Current tracked machine coordinates
+  private _currentX: number = 0;
+  private _currentY: number = 0;
   private _penDown: boolean = false;
 
-  // Origin tracking (set at plot start based on paper position)
-  private _originX: number = 0;  // Machine X at paper top-right corner
-  private _originY: number = 0;  // Machine Y at paper top-right corner
+  // Origin tracking (paper top-right corner in machine coordinates)
+  private _originX: number = 290;
+  private _originY: number = 0;
 
   // Control flags
   private _cancelRequested: boolean = false;
   private _pauseRequested: boolean = false;
   private _currentCommandIndex: number = 0;
 
-  // Streaming mode flag - uses character-counting protocol for much faster execution
+  // Character-counting streaming mode
   private _useStreaming: boolean = true;
 
   constructor(
     commands: GRBLCommands,
-    canvasWidthMm: number = 210,   // A4 width
-    canvasHeightMm: number = 297,  // A4 height
+    canvasWidthMm: number = 210,
+    canvasHeightMm: number = 297
   ) {
     this._cmd = commands;
     this._canvasWidthMm = canvasWidthMm;
@@ -74,45 +197,57 @@ export class PlotExecutor {
     this._canvasHeightMm = heightMm;
   }
 
-  setSpeeds(penDownMmS: number, _penUpMmS: number): void {
-    this._penDownSpeed = penDownMmS;
-    // penUpMmS is unused - GRBL uses G00 rapid moves for pen up (maximum speed)
+  setSpeeds(penDownMmS: number, _penUpMmS?: number): void {
+    this._penDownSpeedOverrideMmS = penDownMmS;
+    this._cmd.setPenConfig({ drawSpeed: penDownMmS * 60 });
   }
 
-  /**
-   * Reset internal position tracking to origin.
-   */
   resetPosition(): void {
     this._currentX = 0;
     this._currentY = 0;
     this._penDown = false;
   }
 
-  // === Control ===
+  validateBounds(commands: PlotCommand[]): PlotBoundsValidation {
+    return validatePlotBounds(commands, this._canvasWidthMm, this._canvasHeightMm);
+  }
+
+  // === Real-Time Control ===
 
   /**
-   * Request pause of current plot.
+   * Pause the active plot immediately via GRBL feed hold (`!`) and suspend stream timeouts.
    */
   pause(): void {
+    if (this._pauseRequested || this._cancelRequested) return;
     this._pauseRequested = true;
-    console.log('Pause requested');
+    this._cmd.setStreamPaused(true);
+    this._cmd.feedHold().catch((err) => {
+      console.warn('[PlotExecutor] Failed to send feed hold (!):', err);
+    });
   }
 
   /**
-   * Resume paused plot.
+   * Resume a paused plot via GRBL cycle start (`~`) and restore stream timeouts.
    */
   resume(): void {
+    if (!this._pauseRequested) return;
     this._pauseRequested = false;
-    console.log('Resume requested');
+    this._cmd.setStreamPaused(false);
+    this._cmd.cycleStart().catch((err) => {
+      console.warn('[PlotExecutor] Failed to send cycle start (~):', err);
+    });
   }
 
   /**
-   * Cancel current plot.
+   * Cancel the active plot immediately:
+   * sends feed hold (`!`) and flushes stream waiters so the execution loop aborts cleanly.
    */
   cancel(): void {
     this._cancelRequested = true;
     this._pauseRequested = false;
-    console.log('Cancel requested');
+    this._cmd.setStreamPaused(false);
+    this._cmd.feedHold().catch(() => {});
+    this._cmd.resetStream();
   }
 
   get isPaused(): boolean {
@@ -126,11 +261,9 @@ export class PlotExecutor {
   // === Execution ===
 
   /**
-   * Execute a list of plot commands.
+   * Execute a list of PlotCommands on the connected plotter.
    *
-   * @param plotCommands - List of PlotCommand objects
-   * @param options - Execution options
-   * @returns True if completed successfully, false if cancelled
+   * @returns `true` if completed successfully, `false` if cancelled by the user.
    */
   async execute(plotCommands: PlotCommand[], options: ExecuteOptions = {}): Promise<boolean> {
     const {
@@ -145,200 +278,266 @@ export class PlotExecutor {
     const total = plotCommands.length;
     this._currentCommandIndex = 0;
 
+    // Guard against empty command lists (prevents NaN% and needless homing)
+    if (total === 0) {
+      const msg = 'No plottable commands found. Add vector strokes or text before plotting.';
+      if (onProgress) {
+        onProgress({
+          state: 'error',
+          currentCommand: 0,
+          totalCommands: 0,
+          percentage: 0,
+          errorMessage: msg,
+          errorCode: 'PLT-V001',
+          currentSide: side,
+        });
+      }
+      throw new Error(msg);
+    }
+
+    // Validate machine bounds before moving the plotter
+    const bounds = this.validateBounds(plotCommands);
+    if (!bounds.valid) {
+      const msg = bounds.warnings[0] || 'Plot contains coordinates outside physical machine limits.';
+      if (onProgress) {
+        onProgress({
+          state: 'error',
+          currentCommand: 0,
+          totalCommands: total,
+          percentage: 0,
+          errorMessage: msg,
+          errorCode: 'PLT-B001',
+          currentSide: side,
+        });
+      }
+      throw new Error(msg);
+    }
+
     try {
-      // Check voltage before starting
       if (checkVoltage) {
         await this._cmd.checkVoltage();
       }
 
-      // Initialize and home the plotter
+      // Report initial 0% plotting state
+      onProgress?.({
+        state: 'plotting',
+        currentCommand: 0,
+        totalCommands: total,
+        percentage: 0,
+        currentSide: side,
+      });
+
+      // Enable motors and ensure pen is up before homing
       await this._cmd.enableMotors();
       await this._cmd.penUp();
       this._penDown = false;
 
-      // Auto-home to establish absolute coordinates
-      console.log('Homing plotter to establish absolute coordinates...');
-      try {
-        await this._cmd.home(60000);
-        await this._delay(5000);  // Wait for homing to complete
-      } catch (err) {
-        console.warn('Homing timeout (may be normal):', err);
-        await this._delay(5000);
+      if (this._cancelRequested) {
+        await this._abortCleanly(onProgress, 0, total, side);
+        return false;
       }
 
-      // Query position after homing
-      const status = await this._cmd.queryStatus();
-      console.log(`After homing: machine position (${status.machineX.toFixed(1)}, ${status.machineY.toFixed(1)})`);
+      // Auto-home to establish verified absolute machine coordinates (NEVER swallow failures!)
+      await this._cmd.home(35000);
 
-      // Move to paper top-right corner (back-right)
-      // Get paper configuration based on canvas size
-      const paperConfig = this._getPaperConfig();
+      if (this._cancelRequested) {
+        await this._abortCleanly(onProgress, 0, total, side);
+        return false;
+      }
+
+      // Move to paper top-right corner and wait for physical Idle (no blind sleep!)
+      const paperConfig = resolvePaperConfig(this._canvasWidthMm, this._canvasHeightMm);
       this._originX = paperConfig.topRightX;
       this._originY = paperConfig.topRightY;
 
-      console.log(`Moving to paper top-right corner: (${this._originX.toFixed(1)}, ${this._originY.toFixed(1)})`);
-      await this._cmd.moveAbsolute(this._originX, this._originY, null);
-      await this._delay(1000);
+      await this._cmd.moveAbsolute(this._originX, this._originY, null, false);
+      await this._cmd.waitForCompletion(30000);
 
-      // Confirm position
-      const posStatus = await this._cmd.queryStatus();
-      console.log(`Pen positioned at: (${posStatus.machineX.toFixed(1)}, ${posStatus.machineY.toFixed(1)})`);
-      console.log(`This is SVG coordinate (${this._canvasWidthMm.toFixed(0)}, 0) - top-right corner of paper`);
-
-      // Initialize current position tracking
       this._currentX = this._originX;
       this._currentY = this._originY;
 
-      // Execute commands using streaming for fast execution
-      // With streaming, commands are queued to GRBL's buffer rather than waiting for each response
-      console.log(`Starting plot execution with ${total} commands (streaming: ${this._useStreaming})`);
+      let lastStatusPollTime = Date.now();
 
-      for (let i = 0; i < plotCommands.length; i++) {
+      for (let i = 0; i < total; i++) {
         this._currentCommandIndex = i;
         const cmd = plotCommands[i];
 
-        // Check for cancel
+        // Check for cancellation
         if (this._cancelRequested) {
-          console.log('Plot cancelled by user');
-          // Wait for any pending streamed commands before pen up
-          if (this._useStreaming) {
-            await this._cmd.waitForStreamComplete(5000).catch(() => {});
-          }
-          await this._cmd.penUp();
+          await this._abortCleanly(onProgress, i, total, side);
           return false;
         }
 
-        // Poll physical pause button less frequently when streaming
-        // (every 100 commands instead of 10, since streaming is much faster)
-        const pollInterval = this._useStreaming ? 100 : 10;
-        if (pollPauseButton && i % pollInterval === 0) {
-          // When streaming, wait for pending commands before checking status
-          if (this._useStreaming) {
-            await this._cmd.waitForStreamComplete(10000).catch(() => {});
-          }
+        // Non-blocking periodic status poll (uses isolated `?` slot — does NOT drain stream or stall lookahead!)
+        const now = Date.now();
+        if (pollPauseButton && !this._pauseRequested && now - lastStatusPollTime >= STATUS_POLL_INTERVAL_MS) {
+          lastStatusPollTime = now;
           try {
             await this._cmd.checkForPauseButton();
           } catch (err: unknown) {
             if (err && typeof err === 'object' && 'code' in err && (err as { code: string }).code === 'PLT-U001') {
-              // Pause button pressed - enter pause state
               this._pauseRequested = true;
-              console.log('Physical pause button pressed');
+              this._cmd.setStreamPaused(true);
             } else {
-              throw err;
+              // Ignore transient status poll errors during streaming; fatal disconnects surface on stream write/wait
+              console.warn('[PlotExecutor] Status poll warning:', formatErrorMessage(err));
             }
           }
         }
 
-        // Handle pause
-        while (this._pauseRequested) {
-          // Wait for pending commands before pausing
-          if (this._useStreaming) {
-            await this._cmd.waitForStreamComplete(10000).catch(() => {});
+        // Wait cleanly while paused (GRBL is in Feed Hold `!`; do NOT drain stream here)
+        if (this._pauseRequested) {
+          onProgress?.({
+            state: 'paused',
+            currentCommand: i,
+            totalCommands: total,
+            percentage: Math.round((i / total) * 100),
+            currentSide: side,
+          });
+
+          while (this._pauseRequested && !this._cancelRequested) {
+            await this._delay(100);
           }
-          if (onProgress) {
-            onProgress({
-              state: 'paused',
-              currentCommand: i,
-              totalCommands: total,
-              percentage: (i / total) * 100,
-              currentSide: side,
-            });
-          }
-          await this._delay(100);
+
           if (this._cancelRequested) {
-            await this._cmd.penUp();
+            await this._abortCleanly(onProgress, i, total, side);
             return false;
           }
-        }
 
-        // Execute command (streams to GRBL buffer, doesn't block)
-        await this._executeCommand(cmd);
-
-        // Report progress
-        if (onProgress) {
-          onProgress({
+          onProgress?.({
             state: 'plotting',
-            currentCommand: i + 1,
+            currentCommand: i,
             totalCommands: total,
-            percentage: ((i + 1) / total) * 100,
+            percentage: Math.round((i / total) * 100),
             currentSide: side,
           });
         }
-      }
 
-      // Finish up - wait for all streamed commands to complete
-      if (this._useStreaming) {
-        console.log('Waiting for streamed commands to complete...');
-        await this._cmd.waitForStreamComplete();
-      }
-      await this._cmd.penUp();
-      await this._cmd.waitForCompletion();
+        // Execute command (streamed continuously into GRBL RX buffer)
+        try {
+          await this._executeCommand(cmd);
+        } catch (err) {
+          if (this._cancelRequested) {
+            await this._abortCleanly(onProgress, i, total, side);
+            return false;
+          }
+          throw err;
+        }
 
-      if (onProgress) {
-        onProgress({
-          state: 'completed',
-          currentCommand: total,
+        // Report progress (cap at 99% until physical completion is verified!)
+        const streamedPct = Math.min(99, Math.round(((i + 1) / total) * 100));
+        onProgress?.({
+          state: 'plotting',
+          currentCommand: i + 1,
           totalCommands: total,
-          percentage: 100,
+          percentage: streamedPct,
           currentSide: side,
         });
       }
+
+      if (this._cancelRequested) {
+        await this._abortCleanly(onProgress, total, total, side);
+        return false;
+      }
+
+      // Drain remaining streamed commands, lift pen, and wait for physical Idle before reporting 100%
+      if (this._useStreaming) {
+        await this._cmd.waitForStreamComplete(120000);
+      }
+
+      if (this._cancelRequested) {
+        await this._abortCleanly(onProgress, total, total, side);
+        return false;
+      }
+
+      await this._cmd.penUp(undefined, false);
+      this._penDown = false;
+      await this._cmd.waitForCompletion(120000);
+
+      onProgress?.({
+        state: 'completed',
+        currentCommand: total,
+        totalCommands: total,
+        percentage: 100,
+        currentSide: side,
+      });
 
       return true;
     } catch (err) {
-      console.error('Plot execution error:', err);
+      if (this._cancelRequested) {
+        await this._abortCleanly(onProgress, this._currentCommandIndex, total, side);
+        return false;
+      }
 
+      const errorMessage = formatErrorMessage(err, 'Plot execution failed');
+      const errorCode =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code: unknown }).code)
+          : undefined;
+
+      console.error('[PlotExecutor] Execution error:', errorMessage, err);
+
+      // Flush stream and lift pen safely on error
+      this._cmd.setStreamPaused(false);
+      this._cmd.resetStream();
       try {
-        await this._cmd.penUp();
+        await this._cmd.penUp(0, false);
+        this._penDown = false;
       } catch {
-        // Best effort pen up
+        // Best effort pen lift
       }
 
-      if (onProgress) {
-        onProgress({
-          state: 'error',
-          currentCommand: this._currentCommandIndex,
-          totalCommands: total,
-          percentage: (this._currentCommandIndex / total) * 100,
-          errorMessage: err instanceof Error ? err.message : String(err),
-          errorCode: err && typeof err === 'object' && 'code' in err ? String((err as { code: unknown }).code) : undefined,
-          currentSide: side,
-        });
-      }
+      onProgress?.({
+        state: 'error',
+        currentCommand: this._currentCommandIndex,
+        totalCommands: total,
+        percentage: total > 0 ? Math.round((this._currentCommandIndex / total) * 100) : 0,
+        errorMessage,
+        errorCode,
+        currentSide: side,
+      });
 
       throw err;
     }
   }
 
-  // === Private Methods ===
+  // === Private Helpers ===
 
   /**
-   * Transform SVG coordinates to plotter machine coordinates.
-   *
-   * Coordinate system mapping:
-   * - Machine: origin (0,0) at back-left after $H homing
-   * - Machine: +X goes RIGHT, -Y goes toward FRONT
-   * - SVG: (0,0) at top-left, +X goes RIGHT, +Y goes DOWN
-   * - Paper positioned flush top-right (back-right) of bed
+   * Perform a clean hardware abort when cancelled:
+   * `!` -> reset stream -> `\x18` soft reset -> `$X` unlock -> pen up -> emit `cancelled`.
    */
-  private _transformCoordinates(svgX: number, svgY: number): { x: number; y: number } {
-    // X: offset from top-right corner (negative = left of start)
-    const relativeX = svgX - this._canvasWidthMm;
+  private async _abortCleanly(
+    onProgress: ProgressCallback | undefined,
+    commandIndex: number,
+    total: number,
+    side: string
+  ): Promise<void> {
+    try {
+      await this._cmd.emergencyStop();
+    } catch {
+      // Best effort hardware stop
+    }
+    this._penDown = false;
 
-    // Y: SVG +Y down = machine -Y (both go toward front/user)
-    const relativeY = -svgY;
-
-    // Add origin offset to get absolute machine coordinates
-    const machineX = this._originX + relativeX;
-    const machineY = this._originY + relativeY;
-
-    return { x: machineX, y: machineY };
+    onProgress?.({
+      state: 'cancelled',
+      currentCommand: commandIndex,
+      totalCommands: total,
+      percentage: total > 0 ? Math.round((commandIndex / total) * 100) : 0,
+      currentSide: side,
+    });
   }
 
-  /**
-   * Execute a single plot command.
-   * Uses streaming mode for fast execution when available.
-   */
+  private _transformCoordinates(svgX: number, svgY: number): { x: number; y: number } {
+    const relativeX = svgX - this._canvasWidthMm;
+    const relativeY = -svgY;
+    return {
+      x: this._originX + relativeX,
+      y: this._originY + relativeY,
+    };
+  }
+
   private async _executeCommand(cmd: PlotCommand): Promise<void> {
     switch (cmd.type) {
       case 'pen_up':
@@ -361,57 +560,31 @@ export class PlotExecutor {
           return;
         }
 
-        // Transform SVG coordinates to plotter coordinates
         const { x: plotterX, y: plotterY } = this._transformCoordinates(cmd.x, cmd.y);
 
-        // Calculate distance for skip check
         const dx = plotterX - this._currentX;
         const dy = plotterY - this._currentY;
         const distance = Math.sqrt(dx * dx + dy * dy);
-
         if (distance < 0.01) {
-          return;  // Less than 0.01mm, skip
+          return;
         }
 
-        // Move with appropriate feed rate
-        // Use streaming mode for fast execution - commands are queued to GRBL's buffer
-        // instead of waiting for each "ok" response
         if (this._penDown) {
-          // Drawing move - G01 with feed rate
-          const feedRate = this._penDownSpeed * 60;  // Convert mm/s to mm/min
+          const penCfg = this._cmd.getPenConfig();
+          const feedRate =
+            this._penDownSpeedOverrideMmS !== null
+              ? this._penDownSpeedOverrideMmS * 60
+              : penCfg.drawSpeed;
           await this._cmd.moveAbsolute(plotterX, plotterY, feedRate, this._useStreaming);
         } else {
-          // Rapid move (pen up) - G00
           await this._cmd.moveAbsolute(plotterX, plotterY, null, this._useStreaming);
         }
 
-        // Update internal position tracking
         this._currentX = plotterX;
         this._currentY = plotterY;
         break;
       }
     }
-  }
-
-  /**
-   * Get paper configuration based on canvas size.
-   */
-  private _getPaperConfig(): PaperConfig {
-    if (this._canvasWidthMm === 210 && this._canvasHeightMm === 297) {
-      return PAPER_CONFIGS.A4;
-    }
-    if (this._canvasWidthMm === 297 && this._canvasHeightMm === 420) {
-      return PAPER_CONFIGS.A3;
-    }
-
-    // Custom size - use A4 positioning as default
-    return {
-      name: 'Custom',
-      width: this._canvasWidthMm,
-      height: this._canvasHeightMm,
-      topRightX: 290.0,
-      topRightY: 0.0,
-    };
   }
 
   private _delay(ms: number): Promise<void> {

@@ -1,30 +1,40 @@
 /**
- * GRBL command abstraction for iDraw 2.0 plotter with DrawCore firmware.
+ * GRBL v1.1 command abstraction for UUNA TEK iDraw 2.0 (DrawCore) and standard GRBL plotters.
  *
- * Provides a high-level interface to the GRBL-based DrawCore firmware.
- * Port of Python backend/core/plotter/grbl_commands.py to TypeScript.
- *
- * Key differences from EBB protocol:
- * - Pen control uses Z-axis: Z0 = UP, Z5 = DOWN (inverted from typical CNC)
- * - Movement uses absolute coordinates with feed rate (mm/min)
- * - Status queries return detailed state information
- * - Does NOT support G2/G3 arc commands (use linear segments)
+ * Supports:
+ * - Z-axis pen actuation (DrawCore default: Z0 = UP, Z5 = DOWN) and Servo PWM (M3 Sxxx / M5)
+ * - Safe empirically verified machine bounds (X: [-7, 290], Y: [-420, 0] — never positive Y)
+ * - Strict GRBL v1.1 status parsing (sub-states, MPos/WPos/WCO, FS/F floats, Bf buffer counts)
+ * - Real-time feed hold (!), cycle start (~), and soft reset (\x18) emergency stop
  */
 
-import type { ISerialConnection } from '../serial/types';
+import { formatErrorMessage, type ISerialConnection } from '../serial/types';
 import {
   GRBLStatus,
   GRBLState,
   PenState,
+  PenConfig,
+  DEFAULT_PEN_CONFIG,
   GRBLError,
-  PEN_HEIGHTS,
   SPEED_LIMITS,
   MACHINE_LIMITS,
   STEPS_PER_MM,
 } from './types';
 
+const KNOWN_GRBL_STATES: ReadonlySet<string> = new Set<GRBLState>([
+  'Idle',
+  'Run',
+  'Hold',
+  'Jog',
+  'Alarm',
+  'Door',
+  'Check',
+  'Home',
+  'Sleep',
+]);
+
 /**
- * High-level GRBL command interface for iDraw 2.0 with DrawCore firmware.
+ * High-level GRBL v1.1 command interface.
  */
 export class GRBLCommands {
   private _conn: ISerialConnection;
@@ -34,15 +44,20 @@ export class GRBLCommands {
   private _currentZ: number = 0;
   private _isInitialized: boolean = false;
 
-  // Configurable pen heights
-  private _penUpZ: number = PEN_HEIGHTS.UP;
-  private _penDownZ: number = PEN_HEIGHTS.DOWN;
+  // Work Coordinate Offset (updated whenever GRBL reports WCO:x,y,z)
+  private _wco: { x: number; y: number; z: number } = { x: 0, y: 0, z: 0 };
 
-  constructor(connection: ISerialConnection) {
+  // Pen & speed configuration (defaults to DrawCore UUNA TEK iDraw 2.0)
+  private _penConfig: PenConfig = { ...DEFAULT_PEN_CONFIG };
+
+  constructor(connection: ISerialConnection, penConfig?: Partial<PenConfig>) {
     this._conn = connection;
+    if (penConfig) {
+      this._penConfig = { ...DEFAULT_PEN_CONFIG, ...penConfig };
+    }
   }
 
-  // === Getters ===
+  // === Getters & Configuration ===
 
   get penState(): PenState {
     return this._penState;
@@ -56,46 +71,79 @@ export class GRBLCommands {
     return this._isInitialized;
   }
 
+  getPenConfig(): PenConfig {
+    return { ...this._penConfig };
+  }
+
+  setPenConfig(config: Partial<PenConfig>): void {
+    this._penConfig = {
+      ...this._penConfig,
+      ...config,
+    };
+  }
+
+  /**
+   * Backward-compatible helper to configure Z-axis pen heights.
+   */
+  setPenHeights(upHeightMm: number, downHeightMm: number): void {
+    this.setPenConfig({
+      mode: 'z-axis',
+      penUpValue: upHeightMm,
+      penDownValue: downHeightMm,
+    });
+  }
+
   // === Initialization ===
 
   /**
-   * Initialize GRBL controller after connection.
-   *
-   * Sets up:
-   * - G21: Millimeter units
-   * - G90: Absolute positioning mode
-   * - G17: XY plane selection
-   * - Syncs current position from status query
+   * Initialize GRBL controller after serial connection:
+   * 1. Send wakeup sequence
+   * 2. Query status (`?`), wake from Sleep or unlock Alarm (`$X`) if needed
+   * 3. Set mm units (`G21`), absolute mode (`G90`), XY plane (`G17`)
+   * 4. Lift pen to known up state and sync position
    */
   async initialize(): Promise<void> {
-    // Set millimeter units
-    await this._sendGcode('G21');
+    // Wakeup newlines
+    try {
+      await this._conn.sendCommandNoResponse('\r\n\r\n');
+      await this._delay(150);
+    } catch {
+      // Non-fatal; proceed to status query
+    }
 
-    // Set absolute positioning mode
-    await this._sendGcode('G90');
+    // Query initial status and recover from Sleep / Alarm
+    const initialStatus = await this.queryStatus();
+    if (initialStatus.state === 'Sleep') {
+      await this._conn.sendCommandNoResponse('\x18');
+      await this._delay(500);
+      await this._sendGcode('$X');
+    } else if (initialStatus.state === 'Alarm') {
+      await this._sendGcode('$X');
+    }
 
-    // Set XY plane
-    await this._sendGcode('G17');
+    // Standard plotting modal state
+    await this._sendGcode('G21'); // Millimeters
+    await this._sendGcode('G90'); // Absolute coordinates
+    await this._sendGcode('G17'); // XY plane
 
-    // Query current position
+    // Lift pen to guaranteed safe up state
+    await this.penUp();
+
+    // Sync current machine position
     const status = await this.queryStatus();
     this._currentX = status.machineX;
     this._currentY = status.machineY;
     this._currentZ = status.machineZ;
-
-    // Determine pen state from Z position
-    if (this._currentZ <= this._penUpZ + 0.5) {
-      this._penState = 'up';
-    } else {
-      this._penState = 'down';
-    }
+    this._penState = 'up';
 
     this._isInitialized = true;
-    console.log(`GRBL initialized at position (${this._currentX}, ${this._currentY}, ${this._currentZ})`);
+    console.log(
+      `[GRBL] Initialized (${status.state}) at (${this._currentX.toFixed(2)}, ${this._currentY.toFixed(2)}, ${this._currentZ.toFixed(2)})`
+    );
   }
 
   /**
-   * Query firmware version.
+   * Query firmware build info (`$I`).
    */
   async getVersion(): Promise<string> {
     return await this._conn.sendCommand('$I');
@@ -104,121 +152,145 @@ export class GRBLCommands {
   // === Pen Control ===
 
   /**
-   * Raise the pen using Z-axis movement.
-   *
-   * @param _delayMs - Ignored for GRBL (provided for API compatibility with EBB)
-   * @param useStreaming - If true and connection supports it, use streaming (default: false)
+   * Raise the pen using the configured actuation mode (z-axis or servo).
    */
-  async penUp(_delayMs?: number, useStreaming: boolean = false): Promise<void> {
-    // _delayMs parameter is ignored for GRBL (API compatibility only)
-    const gcode = `G00 Z${this._penUpZ}`;
-    if (useStreaming && this._conn.streamGcode) {
-      await this._conn.streamGcode(gcode);
+  async penUp(delayMs?: number, useStreaming: boolean = false): Promise<void> {
+    const dwellMs = delayMs ?? this._penConfig.penDelayMs;
+
+    if (this._penConfig.mode === 'servo') {
+      const cmd =
+        this._penConfig.penUpValue <= 0
+          ? 'M5'
+          : `M3 S${Math.round(this._penConfig.penUpValue)}`;
+      await this._sendMotionOrPen(cmd, useStreaming);
+      if (dwellMs > 0) {
+        await this._sendMotionOrPen(`G4 P${(dwellMs / 1000).toFixed(3)}`, useStreaming);
+      }
     } else {
-      await this._sendGcode(gcode);
+      await this._sendMotionOrPen(`G00 Z${this._penConfig.penUpValue}`, useStreaming);
+      if (dwellMs > 0) {
+        await this._sendMotionOrPen(`G4 P${(dwellMs / 1000).toFixed(3)}`, useStreaming);
+      }
+      this._currentZ = this._penConfig.penUpValue;
     }
+
     this._penState = 'up';
-    this._currentZ = this._penUpZ;
-    // Note: No _waitForIdle() here - GRBL's planner handles motion sequencing.
-    // The pen Z movement is queued and will complete before subsequent XY moves start.
   }
 
   /**
-   * Lower the pen using Z-axis movement.
-   *
-   * @param _delayMs - Ignored for GRBL (provided for API compatibility with EBB)
-   * @param useStreaming - If true and connection supports it, use streaming (default: false)
+   * Lower the pen using the configured actuation mode (z-axis or servo).
    */
-  async penDown(_delayMs?: number, useStreaming: boolean = false): Promise<void> {
-    // _delayMs parameter is ignored for GRBL (API compatibility only)
-    const gcode = `G00 Z${this._penDownZ}`;
-    if (useStreaming && this._conn.streamGcode) {
-      await this._conn.streamGcode(gcode);
+  async penDown(delayMs?: number, useStreaming: boolean = false): Promise<void> {
+    const dwellMs = delayMs ?? this._penConfig.penDelayMs;
+
+    if (this._penConfig.mode === 'servo') {
+      const sVal = Math.max(0, Math.round(this._penConfig.penDownValue));
+      await this._sendMotionOrPen(`M3 S${sVal}`, useStreaming);
+      if (dwellMs > 0) {
+        await this._sendMotionOrPen(`G4 P${(dwellMs / 1000).toFixed(3)}`, useStreaming);
+      }
     } else {
-      await this._sendGcode(gcode);
+      await this._sendMotionOrPen(`G00 Z${this._penConfig.penDownValue}`, useStreaming);
+      if (dwellMs > 0) {
+        await this._sendMotionOrPen(`G4 P${(dwellMs / 1000).toFixed(3)}`, useStreaming);
+      }
+      this._currentZ = this._penConfig.penDownValue;
     }
-    this._penState = 'down';
-    this._currentZ = this._penDownZ;
-    // Note: No _waitForIdle() here - GRBL's planner handles motion sequencing.
-    // The pen Z movement is queued and will complete before subsequent XY moves start.
-  }
 
-  /**
-   * Configure pen heights.
-   */
-  setPenHeights(upHeightMm: number, downHeightMm: number): void {
-    this._penUpZ = upHeightMm;
-    this._penDownZ = downHeightMm;
-    console.log(`Pen heights set: up=${upHeightMm}mm, down=${downHeightMm}mm`);
+    this._penState = 'down';
   }
 
   // === Motor Control ===
 
   /**
-   * Enable stepper motors (unlock if in alarm state).
-   *
-   * @param _microstepMode - Ignored for GRBL (provided for API compatibility with EBB)
+   * Enable stepper motors (wakes from Sleep with soft reset if needed, then unlocks `$X`).
    */
   async enableMotors(_microstepMode: number = 1): Promise<void> {
-    // _microstepMode parameter is ignored for GRBL (API compatibility only)
-    // GRBL doesn't use microstep modes like EBB
-    // Clear any alarm state with $X (kill alarm lock)
-    await this._conn.sendCommand('$X');
-    console.log('Motors enabled (GRBL unlocked)');
+    let status: GRBLStatus | null = null;
+    try {
+      status = await this.queryStatus();
+    } catch {
+      // Proceed with unlock
+    }
+
+    if (status?.state === 'Sleep') {
+      await this._conn.sendCommandNoResponse('\x18');
+      await this._delay(500);
+    }
+
+    // Restore step idle lock if supported (non-fatal if firmware rejects)
+    try {
+      await this._sendGcode('$1=255');
+    } catch {
+      // Some firmwares don't allow writing EEPROM or don't need $1
+    }
+
+    await this._sendGcode('$X');
   }
 
   /**
-   * Disable stepper motors (allows manual movement).
+   * Disable stepper motors so the carriage can be positioned manually.
+   * Uses GRBL `$1=0` / `$SLP` safely.
    */
   async disableMotors(): Promise<void> {
+    let disabled = false;
     try {
-      await this._sendGcode('M18');
+      await this._sendGcode('$1=0');
+      disabled = true;
     } catch {
-      // If M18 not supported, try sleep mode
-      await this._conn.sendCommand('$SLP');
+      // Fall back to $SLP
     }
-    console.log('Motors disabled');
+
+    try {
+      await this._sendGcode('$SLP');
+      disabled = true;
+    } catch (err) {
+      if (!disabled) {
+        throw err;
+      }
+    }
   }
 
   // === Movement ===
 
   /**
-   * Move to absolute position.
-   *
-   * @param xMm - Target X position in mm
-   * @param yMm - Target Y position in mm
-   * @param feedRate - Feed rate in mm/min. If null, uses G00 rapid move.
-   * @param useStreaming - If true and connection supports it, use character-counting streaming (default: false)
+   * Move to absolute machine coordinates, clamped to verified physical bounds:
+   * X in [-7, 290], Y in [-420, 0] (NEVER positive Y!).
    */
-  async moveAbsolute(xMm: number, yMm: number, feedRate: number | null = null, useStreaming: boolean = false): Promise<void> {
-    // Clamp to machine limits
-    const x = Math.max(0, Math.min(xMm, MACHINE_LIMITS.MAX_X_MM));
+  async moveAbsolute(
+    xMm: number,
+    yMm: number,
+    feedRate: number | null = null,
+    useStreaming: boolean = false
+  ): Promise<void> {
+    const x = Math.max(MACHINE_LIMITS.MIN_X_MM, Math.min(xMm, MACHINE_LIMITS.MAX_X_MM));
     const y = Math.max(MACHINE_LIMITS.MIN_Y_MM, Math.min(yMm, MACHINE_LIMITS.MAX_Y_MM));
+
+    if (Math.abs(x - xMm) > 0.001 || Math.abs(y - yMm) > 0.001) {
+      console.warn(
+        `[GRBL] Clamped out-of-bounds target (${xMm.toFixed(2)}, ${yMm.toFixed(2)}) -> (${x.toFixed(2)}, ${y.toFixed(2)})`
+      );
+    }
 
     let gcode: string;
     if (feedRate === null) {
-      // Rapid move (G00) - maximum speed
       gcode = `G00 X${x.toFixed(3)} Y${y.toFixed(3)}`;
     } else {
-      // Linear move (G01) with feed rate
-      const f = Math.max(SPEED_LIMITS.MIN_FEED_RATE, Math.min(feedRate, SPEED_LIMITS.MAX_FEED_RATE));
+      const f = Math.max(
+        SPEED_LIMITS.MIN_FEED_RATE,
+        Math.min(feedRate, SPEED_LIMITS.MAX_FEED_RATE)
+      );
       gcode = `G01 X${x.toFixed(3)} Y${y.toFixed(3)} F${f.toFixed(1)}`;
     }
 
-    // Use streaming if available and requested
-    if (useStreaming && this._conn.streamGcode) {
-      await this._conn.streamGcode(gcode);
-    } else {
-      await this._sendGcode(gcode);
-    }
+    await this._sendMotionOrPen(gcode, useStreaming);
 
     this._currentX = x;
     this._currentY = y;
   }
 
   /**
-   * Wait for all streamed commands to complete.
-   * Call this after a batch of streaming moves to ensure they've finished.
+   * Wait for all streamed commands in the serial queue to be acknowledged.
    */
   async waitForStreamComplete(timeoutMs: number = 60000): Promise<void> {
     if (this._conn.waitForStreamComplete) {
@@ -227,31 +299,42 @@ export class GRBLCommands {
   }
 
   /**
+   * Immediately flush/reset any active serial stream queue.
+   */
+  resetStream(): void {
+    this._conn.resetStream?.();
+  }
+
+  /**
+   * Suspend or resume stream timeouts while paused.
+   */
+  setStreamPaused(paused: boolean): void {
+    this._conn.setStreamPaused?.(paused);
+  }
+
+  /**
    * Move relative to current position.
-   *
-   * @param dxMm - X displacement in mm
-   * @param dyMm - Y displacement in mm
-   * @param durationMs - Target duration in ms (converted to feed rate)
    */
   async moveRelative(dxMm: number, dyMm: number, durationMs: number): Promise<void> {
     const targetX = this._currentX + dxMm;
     const targetY = this._currentY + dyMm;
 
-    // Calculate distance and required feed rate
     const distance = Math.sqrt(dxMm * dxMm + dyMm * dyMm);
-    let feedRate: number = SPEED_LIMITS.DEFAULT_DRAW_SPEED;
+    let feedRate: number = this._penConfig.drawSpeed;
 
     if (distance > 0.01 && durationMs > 0) {
-      // Convert duration to feed rate: F = distance / (duration/60000) mm/min
       feedRate = (distance * 60000) / durationMs;
-      feedRate = Math.max(SPEED_LIMITS.MIN_FEED_RATE, Math.min(feedRate, SPEED_LIMITS.MAX_FEED_RATE));
+      feedRate = Math.max(
+        SPEED_LIMITS.MIN_FEED_RATE,
+        Math.min(feedRate, SPEED_LIMITS.MAX_FEED_RATE)
+      );
     }
 
     await this.moveAbsolute(targetX, targetY, feedRate);
   }
 
   /**
-   * Move relative using step counts (EBB compatibility).
+   * Move relative using step counts (legacy compatibility).
    */
   async moveRelativeSteps(dxSteps: number, dySteps: number, durationMs: number): Promise<void> {
     const dxMm = dxSteps / STEPS_PER_MM;
@@ -259,15 +342,68 @@ export class GRBLCommands {
     await this.moveRelative(dxMm, dyMm, durationMs);
   }
 
+  // === Real-Time Motion Control ===
+
+  /**
+   * Real-time feed hold (`!`) — immediately decelerates and pauses GRBL motion.
+   */
+  async feedHold(): Promise<void> {
+    await this._conn.sendCommandNoResponse('!');
+  }
+
+  /**
+   * Real-time cycle start (`~`) — resumes GRBL motion after a feed hold.
+   */
+  async cycleStart(): Promise<void> {
+    await this._conn.sendCommandNoResponse('~');
+  }
+
+  /**
+   * Emergency stop:
+   * 1. Immediately send GRBL soft reset (`\x18`) to halt motion and wipe planner/RX buffers
+   * 2. Flush local stream queue & waiters
+   * 3. Wait for controller reset
+   * 4. Unlock alarm state (`$X`)
+   * 5. Lift pen safely
+   */
+  async emergencyStop(): Promise<void> {
+    // Flush local stream first so nothing keeps writing
+    this._conn.resetStream?.();
+
+    // Send Ctrl-X soft reset immediately
+    try {
+      await this._conn.sendCommandNoResponse('\x18');
+    } catch {
+      // Best effort if connection already dropped
+    }
+
+    await this._delay(500);
+
+    // Clear alarm lock
+    try {
+      await this._conn.sendCommand('$X', 3000);
+    } catch {
+      // Non-fatal if already unlocked or disconnected
+    }
+
+    // Ensure pen is up
+    try {
+      await this.penUp(0, false);
+    } catch {
+      // Best effort
+    }
+
+    this._penState = 'up';
+    console.warn('[GRBL] Emergency stop executed');
+  }
+
   // === Status and Queries ===
 
   /**
-   * Query GRBL status.
-   *
-   * Sends the ? real-time command and parses the response.
+   * Query GRBL status (`?`) and parse strictly.
    */
   async queryStatus(): Promise<GRBLStatus> {
-    const response = await this._conn.sendCommand('?');
+    const response = await this._conn.sendCommand('?', 3000);
     return this._parseStatusResponse(response);
   }
 
@@ -280,167 +416,168 @@ export class GRBLCommands {
   }
 
   /**
-   * Wait for all movements to complete.
+   * Wait until GRBL physically finishes all planned moves and enters `Idle`.
    */
-  async waitForCompletion(timeoutMs: number = 60000): Promise<void> {
+  async waitForCompletion(timeoutMs: number = 120000): Promise<void> {
     await this._waitForIdle(timeoutMs);
   }
 
   // === Homing ===
 
   /**
-   * Execute GRBL homing cycle.
+   * Execute GRBL homing cycle (`$H`) with a 35s default timeout and strict error checking.
    */
-  async home(timeoutMs: number = 30000): Promise<void> {
+  async home(timeoutMs: number = 35000): Promise<void> {
     try {
-      await this._conn.sendCommand('$H');
+      // Lift pen first (best effort — skip if currently in Alarm lock where motion is blocked)
+      try {
+        const preStatus = await this.queryStatus();
+        if (preStatus.state === 'Idle') {
+          await this.penUp(0, false);
+        }
+      } catch {
+        // Proceed with $H
+      }
+
+      // Send $H and validate GRBL response for error:/ALARM:.
+      // On DrawCore / iDraw 2.0 ($27=1.0mm pull-off), if the carriage is already
+      // parked deeply against the X/Y limit switches, $H can return ALARM:8
+      // ("pull-off failed to clear switch"). Automatically back off 5mm once and retry.
+      try {
+        await this._sendGcode('$H', timeoutMs);
+      } catch (homeErr) {
+        if (this._isGRBLError(homeErr) && homeErr.alarmCode === '8') {
+          console.warn('[GRBL] Homing ALARM:8 (limit switch pressed) — resetting, backing off 8mm, and retrying $H');
+          try {
+            // Clear mandatory "[MSG:Reset to continue]" state after homing alarm before unlocking
+            await this._conn.sendCommandNoResponse('\x18');
+            await this._delay(600);
+            await this._sendGcode('$X', 5000);
+            await this._sendGcode('G21', 3000);
+            await this._sendGcode('G90', 3000);
+            await this.penUp(0, false);
+            await this._sendGcode('G91', 3000);
+            await this._sendGcode('G00 X8.000 Y-8.000', 5000);
+            await this._sendGcode('G90', 3000);
+            await this._waitForIdle(10000);
+          } catch {
+            // Ensure absolute mode before retrying or failing
+            await this._sendGcode('G90', 3000).catch(() => {});
+          }
+          await this._sendGcode('$H', timeoutMs);
+        } else {
+          throw homeErr;
+        }
+      }
+
+      // Confirm controller settles to Idle
       await this._waitForIdle(timeoutMs);
 
-      // After homing, sync position
+      // Sync absolute position after homing
       const status = await this.queryStatus();
       this._currentX = status.machineX;
       this._currentY = status.machineY;
       this._currentZ = status.machineZ;
-
-      // Assume pen is up after homing
       this._penState = 'up';
 
-      console.log(`Homing completed at (${this._currentX}, ${this._currentY}, ${this._currentZ})`);
+      console.log(
+        `[GRBL] Homing completed at (${this._currentX.toFixed(2)}, ${this._currentY.toFixed(2)}, ${this._currentZ.toFixed(2)})`
+      );
     } catch (err) {
-      throw this._createGRBLError('PLT-M001', 'Homing failed', String(err));
+      if (this._isGRBLError(err)) {
+        throw err;
+      }
+      throw this._createGRBLError(
+        'PLT-M001',
+        `Homing failed: ${formatErrorMessage(err, 'Unable to complete homing cycle')}`
+      );
     }
-  }
-
-  // === Emergency Stop ===
-
-  /**
-   * Emergency stop - halt all motion immediately.
-   */
-  async emergencyStop(): Promise<void> {
-    // Send feed hold (immediate stop) - real-time command
-    await this._conn.sendCommandNoResponse('!');
-    await this._delay(100);
-
-    // Soft reset (Ctrl-X = 0x18)
-    await this._conn.sendCommandNoResponse('\x18');
-    await this._delay(500);
-
-    // Clear alarm state
-    try {
-      await this._conn.sendCommand('$X');
-    } catch {
-      // May fail if in certain states
-    }
-
-    console.warn('Emergency stop executed');
   }
 
   // === Hardware Status ===
 
   /**
-   * Query pause button state via Hold state check.
-   *
-   * @returns 1 if in Hold state, 0 otherwise, -1 on error
+   * Query pause state via GRBL Hold/Door status check.
+   * @returns 1 if in Hold/Door state, 0 otherwise, -1 on communication error
    */
   async queryPauseButton(): Promise<number> {
     try {
       const status = await this.queryStatus();
-      return status.state === 'Hold' ? 1 : 0;
+      return status.state === 'Hold' || status.state === 'Door' ? 1 : 0;
     } catch {
       return -1;
     }
   }
 
   /**
-   * Check if pause was triggered (Hold state).
-   *
-   * @returns false if not paused
-   * @throws GRBLError if in Hold state
+   * Check if physical pause / hold was triggered.
+   * @throws GRBLError with code `PLT-U001` if in Hold/Door state
    */
   async checkForPauseButton(): Promise<boolean> {
     const result = await this.queryPauseButton();
     if (result === 1) {
-      throw this._createGRBLError('PLT-U001', 'Pause button pressed');
+      throw this._createGRBLError('PLT-U001', 'Plotter paused (GRBL Hold state)');
     }
     return false;
   }
 
   /**
-   * Check voltage - no-op for GRBL (doesn't support voltage monitoring).
+   * No-op for GRBL (GRBL does not report supply voltage).
    */
   async checkVoltage(): Promise<void> {
-    // GRBL doesn't support voltage monitoring
+    // GRBL does not support voltage queries
   }
 
-  // === Calibration Methods ===
+  // === Calibration Helpers ===
 
   /**
-   * Move to position for calibration.
-   *
-   * @param xMm - Target X position in mm
-   * @param yMm - Target Y position in mm
-   * @param speedMmS - Speed in mm/s (converted to mm/min)
+   * Move safely to an absolute machine position for calibration.
    */
   async moveToPosition(xMm: number, yMm: number, speedMmS: number = 50.0): Promise<void> {
-    const feedRate = speedMmS * 60; // Convert mm/s to mm/min
+    const feedRate = speedMmS * 60;
     await this.moveAbsolute(xMm, yMm, feedRate);
     await this._waitForIdle(60000);
-    console.log(`Moved to position (${xMm}, ${yMm}) mm`);
   }
 
   /**
-   * Draw test pattern (square with X diagonals) for calibration.
-   *
-   * @param sizeMm - Size of the test pattern square in mm
-   * @param speedMmS - Drawing speed in mm/s
+   * Draw a small square with X diagonals starting at the current position,
+   * extending in +X and -Y (toward front of paper — safely inside Y <= 0 bounds).
    */
   async drawTestPattern(sizeMm: number = 10.0, speedMmS: number = 30.0): Promise<void> {
-    const feedRate = speedMmS * 60; // Convert mm/s to mm/min
-    const startX = this._currentX;
-    const startY = this._currentY;
+    const feedRate = speedMmS * 60;
+    const startX = Math.min(this._currentX, MACHINE_LIMITS.MAX_X_MM - sizeMm);
+    const startY = Math.max(
+      MACHINE_LIMITS.MIN_Y_MM + sizeMm,
+      Math.min(this._currentY, MACHINE_LIMITS.MAX_Y_MM)
+    );
 
-    // Draw square
+    const endX = startX + sizeMm;
+    const endY = startY - sizeMm; // Negative Y moves toward front (down on paper)
+
+    await this.penUp();
+    await this.moveAbsolute(startX, startY, null);
+    await this._waitForIdle(30000);
+
+    // Square outline
     await this.penDown();
-
-    // Right
-    await this.moveAbsolute(startX + sizeMm, startY, feedRate);
-    await this._waitForIdle(60000);
-
-    // Down
-    await this.moveAbsolute(startX + sizeMm, startY + sizeMm, feedRate);
-    await this._waitForIdle(60000);
-
-    // Left
-    await this.moveAbsolute(startX, startY + sizeMm, feedRate);
-    await this._waitForIdle(60000);
-
-    // Up (back to start)
+    await this.moveAbsolute(endX, startY, feedRate);
+    await this.moveAbsolute(endX, endY, feedRate);
+    await this.moveAbsolute(startX, endY, feedRate);
     await this.moveAbsolute(startX, startY, feedRate);
-    await this._waitForIdle(60000);
 
+    // First diagonal
+    await this.moveAbsolute(endX, endY, feedRate);
     await this.penUp();
 
-    // Draw first diagonal (top-left to bottom-right)
+    // Second diagonal
+    await this.moveAbsolute(endX, startY, null);
     await this.penDown();
-    await this.moveAbsolute(startX + sizeMm, startY + sizeMm, feedRate);
-    await this._waitForIdle(60000);
+    await this.moveAbsolute(startX, endY, feedRate);
     await this.penUp();
 
-    // Move to top-right corner
-    await this.moveAbsolute(startX + sizeMm, startY, null); // Rapid
+    // Return to start
+    await this.moveAbsolute(startX, startY, null);
     await this._waitForIdle(60000);
-
-    // Draw second diagonal (top-right to bottom-left)
-    await this.penDown();
-    await this.moveAbsolute(startX, startY + sizeMm, feedRate);
-    await this._waitForIdle(60000);
-    await this.penUp();
-
-    // Return to start position
-    await this.moveAbsolute(startX, startY, null); // Rapid
-    await this._waitForIdle(60000);
-
-    console.log(`Test pattern drawn (${sizeMm}mm square with X)`);
   }
 
   // === Utility ===
@@ -455,78 +592,187 @@ export class GRBLCommands {
 
   // === Private Methods ===
 
+  private async _sendMotionOrPen(gcode: string, useStreaming: boolean): Promise<void> {
+    if (useStreaming && this._conn.streamGcode) {
+      await this._conn.streamGcode(gcode);
+    } else {
+      await this._sendGcode(gcode);
+    }
+  }
+
   private async _sendGcode(gcode: string, timeout: number = 5000): Promise<string> {
     const response = await this._conn.sendCommand(gcode, timeout);
+    const lines = response.split(/\r?\n/).map((l) => l.trim());
 
-    // Check for error response
-    if (response.toLowerCase().includes('error:')) {
-      const errorMatch = response.toLowerCase().match(/error:(\d+)/);
-      const errorCode = errorMatch ? errorMatch[1] : 'unknown';
-      throw this._createGRBLError('PLT-X003', 'Command rejected', response, gcode, errorCode);
-    }
+    for (const line of lines) {
+      const errorMatch = /^error:(\d+)/i.exec(line);
+      if (errorMatch) {
+        throw this._createGRBLError(
+          'PLT-X003',
+          `Command "${gcode}" rejected by GRBL`,
+          line,
+          gcode,
+          errorMatch[1]
+        );
+      }
 
-    // Check for alarm
-    if (response.toUpperCase().includes('ALARM')) {
-      const alarmMatch = response.toUpperCase().match(/ALARM:(\d+)/);
-      const alarmCode = alarmMatch ? alarmMatch[1] : 'unknown';
-      throw this._createGRBLError('PLT-G001', 'GRBL alarm triggered', response, gcode, undefined, alarmCode);
+      const alarmMatch = /^ALARM:(\d+)/i.exec(line);
+      if (alarmMatch) {
+        throw this._createGRBLError(
+          'PLT-G001',
+          `GRBL alarm triggered during "${gcode}"`,
+          line,
+          gcode,
+          undefined,
+          alarmMatch[1]
+        );
+      }
     }
 
     return response;
   }
 
+  /**
+   * Parse GRBL v1.1 status report frame:
+   * `<State[:SubState]|MPos:x,y,z|WPos:x,y,z|WCO:x,y,z|Bf:p,rx|FS:f,s|F:f|Pn:XYZ>`
+   * Throws GRBLError on malformed/garbage input instead of faking (0, 0, 0).
+   */
   private _parseStatusResponse(response: string): GRBLStatus {
-    let state: GRBLState = 'Unknown';
-    let mx = 0, my = 0, mz = 0;
-    let wx: number | undefined, wy: number | undefined, wz: number | undefined;
-    let feed = 0, spindle = 0;
+    const frameMatch = /<([^>]+)>/.exec(response);
+    if (!frameMatch) {
+      throw this._createGRBLError(
+        'PLT-X002',
+        'Invalid GRBL status response',
+        response
+      );
+    }
+
+    const fields = frameMatch[1].split('|').map((f) => f.trim()).filter(Boolean);
+    if (fields.length === 0) {
+      throw this._createGRBLError(
+        'PLT-X002',
+        'Empty GRBL status frame',
+        response
+      );
+    }
+
+    // Parse state and optional numeric sub-state (e.g., Hold:0, Door:1)
+    const [rawState, rawSubState] = fields[0].split(':');
+    const state: GRBLState = KNOWN_GRBL_STATES.has(rawState)
+      ? (rawState as GRBLState)
+      : 'Unknown';
+    const subState =
+      rawSubState !== undefined && /^\d+$/.test(rawSubState)
+        ? parseInt(rawSubState, 10)
+        : undefined;
+
+    let mx: number | undefined;
+    let my: number | undefined;
+    let mz: number | undefined;
+    let wx: number | undefined;
+    let wy: number | undefined;
+    let wz: number | undefined;
+    let feed = 0;
+    let spindle = 0;
+    let plannerBuffer: number | undefined;
+    let rxBuffer: number | undefined;
     let pins: string | undefined;
 
-    // Extract state
-    const stateMatch = response.match(/<(\w+)\|/);
-    if (stateMatch) {
-      state = stateMatch[1] as GRBLState;
+    for (let i = 1; i < fields.length; i++) {
+      const field = fields[i];
+
+      const wcoMatch = /^WCO:([-\d.]+),([-\d.]+),([-\d.]+)/.exec(field);
+      if (wcoMatch) {
+        this._wco = {
+          x: parseFloat(wcoMatch[1]),
+          y: parseFloat(wcoMatch[2]),
+          z: parseFloat(wcoMatch[3]),
+        };
+        continue;
+      }
+
+      const mposMatch = /^MPos:([-\d.]+),([-\d.]+),([-\d.]+)/.exec(field);
+      if (mposMatch) {
+        mx = parseFloat(mposMatch[1]);
+        my = parseFloat(mposMatch[2]);
+        mz = parseFloat(mposMatch[3]);
+        continue;
+      }
+
+      const wposMatch = /^WPos:([-\d.]+),([-\d.]+),([-\d.]+)/.exec(field);
+      if (wposMatch) {
+        wx = parseFloat(wposMatch[1]);
+        wy = parseFloat(wposMatch[2]);
+        wz = parseFloat(wposMatch[3]);
+        continue;
+      }
+
+      const fsMatch = /^FS:([-\d.]+),([-\d.]+)/.exec(field);
+      if (fsMatch) {
+        feed = parseFloat(fsMatch[1]);
+        spindle = parseFloat(fsMatch[2]);
+        continue;
+      }
+
+      const fMatch = /^F:([-\d.]+)/.exec(field);
+      if (fMatch) {
+        feed = parseFloat(fMatch[1]);
+        continue;
+      }
+
+      const bfMatch = /^Bf:(\d+),(\d+)/.exec(field);
+      if (bfMatch) {
+        plannerBuffer = parseInt(bfMatch[1], 10);
+        rxBuffer = parseInt(bfMatch[2], 10);
+        continue;
+      }
+
+      const pnMatch = /^Pn:([XYZPDHRS]+)/.exec(field);
+      if (pnMatch) {
+        pins = pnMatch[1];
+        continue;
+      }
     }
 
-    // Extract machine position
-    const mposMatch = response.match(/MPos:([-\d.]+),([-\d.]+),([-\d.]+)/);
-    if (mposMatch) {
-      mx = parseFloat(mposMatch[1]);
-      my = parseFloat(mposMatch[2]);
-      mz = parseFloat(mposMatch[3]);
+    // Reconcile MPos and WPos via tracked WCO
+    if (mx === undefined && wx !== undefined && wy !== undefined && wz !== undefined) {
+      mx = wx + this._wco.x;
+      my = wy + this._wco.y;
+      mz = wz + this._wco.z;
+    } else if (wx === undefined && mx !== undefined && my !== undefined && mz !== undefined) {
+      wx = mx - this._wco.x;
+      wy = my - this._wco.y;
+      wz = mz - this._wco.z;
     }
 
-    // Extract work position (if present)
-    const wposMatch = response.match(/WPos:([-\d.]+),([-\d.]+),([-\d.]+)/);
-    if (wposMatch) {
-      wx = parseFloat(wposMatch[1]);
-      wy = parseFloat(wposMatch[2]);
-      wz = parseFloat(wposMatch[3]);
-    }
-
-    // Extract feed rate and spindle speed
-    const fsMatch = response.match(/FS:(\d+),(\d+)/);
-    if (fsMatch) {
-      feed = parseFloat(fsMatch[1]);
-      spindle = parseFloat(fsMatch[2]);
-    }
-
-    // Extract pin states
-    const pnMatch = response.match(/Pn:([XYZPDHRS]+)/);
-    if (pnMatch) {
-      pins = pnMatch[1];
+    if (
+      mx === undefined ||
+      my === undefined ||
+      mz === undefined ||
+      Number.isNaN(mx) ||
+      Number.isNaN(my) ||
+      Number.isNaN(mz)
+    ) {
+      throw this._createGRBLError(
+        'PLT-X002',
+        'GRBL status response missing valid position coordinates',
+        response
+      );
     }
 
     return {
       state,
+      subState,
       machineX: mx,
       machineY: my,
       machineZ: mz,
-      feedRate: feed,
-      spindleSpeed: spindle,
+      feedRate: Number.isNaN(feed) ? 0 : feed,
+      spindleSpeed: Number.isNaN(spindle) ? 0 : spindle,
       workX: wx,
       workY: wy,
       workZ: wz,
+      plannerBuffer,
+      rxBuffer,
       pins,
     };
   }
@@ -542,18 +788,32 @@ export class GRBLCommands {
       }
 
       if (status.state === 'Alarm') {
-        throw this._createGRBLError('PLT-G001', 'GRBL alarm state', JSON.stringify({
-          alarmState: status.state,
-          position: { x: status.machineX, y: status.machineY, z: status.machineZ },
-        }));
+        throw this._createGRBLError(
+          'PLT-G001',
+          `GRBL entered Alarm state at (${status.machineX.toFixed(1)}, ${status.machineY.toFixed(1)})`
+        );
       }
 
       if (Date.now() - startTime > timeoutMs) {
-        throw this._createGRBLError('PLT-M002', 'Motion timeout', `Timeout after ${timeoutMs}ms`);
+        throw this._createGRBLError(
+          'PLT-M002',
+          `Motion timed out after ${Math.round(timeoutMs / 1000)}s (current state: ${status.state})`
+        );
       }
 
-      await this._delay(50);
+      await this._delay(60);
     }
+  }
+
+  private _isGRBLError(err: unknown): err is GRBLError {
+    return (
+      typeof err === 'object' &&
+      err !== null &&
+      'code' in err &&
+      'message' in err &&
+      typeof (err as GRBLError).code === 'string' &&
+      (err as GRBLError).code.startsWith('PLT-')
+    );
   }
 
   private _createGRBLError(

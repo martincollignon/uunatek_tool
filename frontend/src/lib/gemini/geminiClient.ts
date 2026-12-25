@@ -13,13 +13,14 @@ export interface GeminiStatusResponse {
 export interface GeminiGenerateResponse {
   image_base64: string;
   prompt_used: string;
+  mime_type?: string;
 }
 
 /**
  * Check if Gemini API is configured
  */
 export async function checkGeminiStatus(): Promise<GeminiStatusResponse> {
-  const apiKey = getApiKey();
+  const apiKey = await getApiKey();
 
   if (!apiKey) {
     return {
@@ -35,7 +36,7 @@ export async function checkGeminiStatus(): Promise<GeminiStatusResponse> {
 }
 
 /**
- * Generate image from text prompt using Nano Banana (Gemini 2.5 Flash Image)
+ * Generate image from text prompt using Gemini image generation
  */
 export async function generateImage(
   prompt: string,
@@ -43,7 +44,7 @@ export async function generateImage(
   _width: number = 512,
   _height: number = 512
 ): Promise<GeminiGenerateResponse> {
-  const apiKey = getApiKey();
+  const apiKey = await getApiKey();
   if (!apiKey) {
     throw new Error('Gemini API key not configured');
   }
@@ -58,12 +59,8 @@ export async function generateImage(
       model: 'gemini-3-pro-image-preview',
       contents: enhancedPrompt,
       config: {
-        generationConfig: {
-          imageConfig: {
-            imageSize: '2K',
-          },
-        },
-      } as any,
+        responseModalities: ['IMAGE', 'TEXT'],
+      },
     });
 
     // Get the generated image from the response
@@ -84,8 +81,8 @@ export async function generateImage(
     }
 
     // Find the inline data part with the image
-    const imagePart = parts.find((part: any) => part.inlineData);
-    if (!imagePart || !imagePart.inlineData || !imagePart.inlineData.data) {
+    const imagePart = parts.find((part) => Boolean(part.inlineData?.data));
+    if (!imagePart?.inlineData?.data) {
       throw new Error('No image data in response');
     }
 
@@ -93,6 +90,7 @@ export async function generateImage(
     return {
       image_base64: imagePart.inlineData.data,
       prompt_used: enhancedPrompt,
+      mime_type: imagePart.inlineData.mimeType || 'image/png',
     };
   } catch (error) {
     console.error('Failed to generate image:', error);
@@ -101,14 +99,15 @@ export async function generateImage(
 }
 
 /**
- * Process image for plotter (convert to line art) using Nano Banana
+ * Process image for plotter (convert to line art) using Gemini
  */
 export async function processImageForPlotter(
   imageBase64: string,
   style?: string,
-  customPrompt?: string
+  customPrompt?: string,
+  explicitMimeType?: string
 ): Promise<GeminiGenerateResponse> {
-  const apiKey = getApiKey();
+  const apiKey = await getApiKey();
   if (!apiKey) {
     throw new Error('Gemini API key not configured');
   }
@@ -129,16 +128,17 @@ IMPORTANT: Generate a NEW image with these specifications:
 - Suitable for a pen plotter machine to physically draw`;
 
   try {
-    // Convert base64 to proper format
-    const imageData = imageBase64.replace(/^data:image\/[a-z]+;base64,/, '');
-
-    // Detect MIME type from base64 data
-    let mimeType = 'image/png';
-    if (imageBase64.startsWith('data:image/jpeg') || imageBase64.startsWith('data:image/jpg')) {
-      mimeType = 'image/jpeg';
-    } else if (imageBase64.startsWith('data:image/webp')) {
-      mimeType = 'image/webp';
+    // Detect MIME type from data URL if present, falling back to explicitMimeType or image/png
+    const dataUrlMatch = imageBase64.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
+    let mimeType = explicitMimeType || 'image/png';
+    if (dataUrlMatch) {
+      mimeType = dataUrlMatch[1] === 'image/jpg' ? 'image/jpeg' : dataUrlMatch[1];
     }
+
+    // Strip data URL prefix if present
+    const imageData = dataUrlMatch
+      ? imageBase64.slice(dataUrlMatch[0].length)
+      : imageBase64;
 
     const response = await ai.models.generateContent({
       model: 'gemini-3-pro-image-preview',
@@ -146,18 +146,14 @@ IMPORTANT: Generate a NEW image with these specifications:
         {
           inlineData: {
             data: imageData,
-            mimeType: mimeType,
+            mimeType,
           },
         },
         fullPrompt,
       ],
       config: {
-        generationConfig: {
-          imageConfig: {
-            imageSize: '2K',
-          },
-        },
-      } as any,
+        responseModalities: ['IMAGE', 'TEXT'],
+      },
     });
 
     // Get the generated image from the response
@@ -178,8 +174,8 @@ IMPORTANT: Generate a NEW image with these specifications:
     }
 
     // Find the inline data part with the image
-    const imagePart = parts.find((part: any) => part.inlineData);
-    if (!imagePart || !imagePart.inlineData || !imagePart.inlineData.data) {
+    const imagePart = parts.find((part) => Boolean(part.inlineData?.data));
+    if (!imagePart?.inlineData?.data) {
       throw new Error('No processed image data in response');
     }
 
@@ -187,6 +183,7 @@ IMPORTANT: Generate a NEW image with these specifications:
     return {
       image_base64: imagePart.inlineData.data,
       prompt_used: fullPrompt,
+      mime_type: imagePart.inlineData.mimeType || 'image/png',
     };
   } catch (error) {
     console.error('Failed to process image:', error);
@@ -196,20 +193,33 @@ IMPORTANT: Generate a NEW image with these specifications:
 
 /**
  * Get API key from various sources
- * Priority: Environment variable > Tauri (desktop) > localStorage (user-provided)
+ * Priority: Environment variable > Tauri bundled key (desktop) > localStorage (user-provided)
  */
-function getApiKey(): string | null {
+async function getApiKey(): Promise<string | null> {
   // 1. Check environment variable (web build-time or dev)
   const envKey = import.meta.env.VITE_GEMINI_API_KEY;
   if (envKey && envKey !== 'your_api_key_here') return envKey;
 
-  // 2. Check if running in Tauri (desktop app)
-  // The Tauri command will handle bundled keys
-  // This is checked via the Tauri commands when needed
+  // 2. Check if running in Tauri (desktop app) for a bundled key
+  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const bundledKey = await invoke<string | null>('get_bundled_gemini_api_key');
+      if (bundledKey && bundledKey !== 'your_api_key_here') {
+        return bundledKey;
+      }
+    } catch (error) {
+      console.warn('Failed to read bundled Gemini API key from Tauri:', error);
+    }
+  }
 
   // 3. Fall back to localStorage (user-provided key in UI)
-  const storedKey = localStorage.getItem('gemini_api_key');
-  if (storedKey) return storedKey;
+  try {
+    const storedKey = localStorage.getItem('gemini_api_key');
+    if (storedKey) return storedKey;
+  } catch {
+    // localStorage may be unavailable in restricted contexts
+  }
 
   return null;
 }

@@ -1,4 +1,4 @@
-import type { Canvas, FabricObject } from 'fabric';
+import { Group, type Canvas, type FabricObject } from 'fabric';
 import {
   createPolkaDotFill,
   createDiagonalStripeFill,
@@ -7,17 +7,25 @@ import {
   createGraphGridFill,
   createPlusGridFill,
   createSquiggleFill,
+  type FillPatternOptions,
 } from './fillPatterns';
 
-// Map pattern IDs to their creation functions
-export const FILL_PATTERN_CREATORS: Record<string, (options: any) => any> = {
+// Map canonical pattern IDs (and legacy aliases) to their creation functions
+export const FILL_PATTERN_CREATORS: Record<string, (options: FillPatternOptions) => Group> = {
+  // Canonical IDs matching fillPatterns.ts & FrameGalleryDialog.tsx
+  'polka-dot': createPolkaDotFill,
+  'diagonal-stripe': createDiagonalStripeFill,
+  'chevron': createChevronFill,
+  'checkerboard': createCheckerboardFill,
+  'graph-grid': createGraphGridFill,
+  'plus-grid': createPlusGridFill,
+  'squiggle': createSquiggleFill,
+  // Legacy aliases for backward compatibility with saved projects
   'polkadot': createPolkaDotFill,
   'diagonal': createDiagonalStripeFill,
   'chevron-fill': createChevronFill,
-  'checkerboard': createCheckerboardFill,
   'graph': createGraphGridFill,
   'plus': createPlusGridFill,
-  'squiggle': createSquiggleFill,
 };
 
 interface PatternUpdateOptions {
@@ -54,6 +62,21 @@ export function debounce<T extends (...args: any[]) => any>(
 }
 
 /**
+ * Recursively apply a style property to child objects inside a Group (or directly to a leaf object)
+ */
+function applyStyleToPatternObjects(obj: FabricObject, prop: string, value: unknown): void {
+  if (obj instanceof Group || typeof (obj as Group).getObjects === 'function') {
+    const children = (obj as Group).getObjects();
+    for (const child of children) {
+      applyStyleToPatternObjects(child, prop, value);
+    }
+    obj.set('dirty', true);
+  } else {
+    obj.set(prop, value);
+  }
+}
+
+/**
  * Update pattern properties in-place when possible
  * This avoids recreating the entire pattern for simple property changes
  */
@@ -63,21 +86,21 @@ export function updatePatternPropertiesInPlace(
 ): boolean {
   let updated = false;
 
-  // Update stroke color if changed
+  // Update stroke color on child objects if changed
   if (updates.strokeColor !== undefined) {
     const currentColor = (obj as any).fillPatternStroke;
     if (currentColor !== updates.strokeColor) {
-      obj.set('stroke', updates.strokeColor);
+      applyStyleToPatternObjects(obj, 'stroke', updates.strokeColor);
       (obj as any).fillPatternStroke = updates.strokeColor;
       updated = true;
     }
   }
 
-  // Update stroke width if changed
+  // Update stroke width on child objects if changed
   if (updates.strokeWidth !== undefined) {
     const currentWidth = (obj as any).fillPatternStrokeWidth;
     if (currentWidth !== updates.strokeWidth) {
-      obj.set('strokeWidth', updates.strokeWidth * 3);
+      applyStyleToPatternObjects(obj, 'strokeWidth', updates.strokeWidth * 3);
       (obj as any).fillPatternStrokeWidth = updates.strokeWidth;
       updated = true;
     }
@@ -112,17 +135,18 @@ export function regenerateFillPattern(
   if (!createFn) return null;
 
   // Get existing properties, applying updates
-  const borderMargin = (obj as any).fillPatternBorderMargin || 10;
+  const borderMargin = (obj as any).fillPatternBorderMargin ?? 10;
   const spacing = updates.spacing ?? (obj as any).fillPatternSpacing ?? 4;
   const strokeColor = updates.strokeColor ?? (obj as any).fillPatternStroke ?? '#000000';
   const strokeWidth = updates.strokeWidth ?? (obj as any).fillPatternStrokeWidth ?? 0.5;
+  const drawBorder = (obj as any).fillPatternDrawBorder ?? true;
   const rotation = obj.angle || 0;
 
   // Store position before removing
   const left = obj.left;
   const top = obj.top;
 
-  // Create new pattern with updated properties
+  // Create new pattern with updated properties (pass rotation so dimensions cover rotated canvas)
   const newPattern = createFn({
     canvasWidthMm: currentProject.width_mm,
     canvasHeightMm: currentProject.height_mm,
@@ -130,7 +154,8 @@ export function regenerateFillPattern(
     spacingMm: spacing,
     strokeWidth: strokeWidth * 3,
     stroke: strokeColor,
-    rotation: 0, // We'll set rotation after
+    drawBorder,
+    rotation,
   });
 
   // Copy metadata to new pattern
@@ -139,9 +164,10 @@ export function regenerateFillPattern(
   newPattern.set('fillPatternBorderMargin', borderMargin);
   newPattern.set('fillPatternStroke', strokeColor);
   newPattern.set('fillPatternStrokeWidth', strokeWidth);
-  newPattern.set('angle', rotation);
+  newPattern.set('fillPatternDrawBorder', drawBorder);
   newPattern.set('left', left);
   newPattern.set('top', top);
+  newPattern.setCoords();
 
   // Remove old pattern and add new one
   canvas.remove(obj);

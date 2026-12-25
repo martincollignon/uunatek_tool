@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { X, Check, ChevronRight, ChevronUp, Loader2, AlertCircle } from 'lucide-react';
 import { usePlotterStore } from '../../stores/plotterStore';
+import { formatErrorMessage } from '../../lib/serial';
 import type { PlotCommand } from '../../lib/plotter';
 
 interface Props {
@@ -8,15 +9,36 @@ interface Props {
 }
 
 type WizardStep = 1 | 2 | 3 | 4 | 5;
-type TestResult = 'pending' | 'success' | 'retry';
+
+/**
+ * Safe calibration target on A4 paper (210 × 297 mm) placed flush back-right at (290, 0).
+ * Per PLOTTER_COORDINATE_SYSTEM.md:
+ * - A4 top-left: (80, 0), top-right: (290, 0), bottom-left: (80, -297), bottom-right: (290, -297)
+ * - Center of A4 in machine coordinates: X = 185 mm, Y = -148.5 mm (NEGATIVE Y!)
+ * - Center of A4 in SVG coordinates: (105 mm, 148.5 mm)
+ */
+const CALIBRATION_MACHINE_X = 185;
+const CALIBRATION_MACHINE_Y = -148.5;
+const CALIBRATION_SVG_CENTER_X = 105;
+const CALIBRATION_SVG_CENTER_Y = 148.5;
+const A4_WIDTH_MM = 210;
+const A4_HEIGHT_MM = 297;
 
 export function CalibrationWizard({ onClose }: Props) {
-  const { penUp, penDown, moveTo, home, startPlot } = usePlotterStore();
+  const {
+    penUp,
+    penDown,
+    moveTo,
+    home,
+    startPlot,
+    clearPlotProgress,
+    setCanvasSize,
+  } = usePlotterStore();
 
   const [currentStep, setCurrentStep] = useState<WizardStep>(1);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [testResult, setTestResult] = useState<TestResult>('pending');
+  const [hasDrawnTest, setHasDrawnTest] = useState(false);
   const [penIsDown, setPenIsDown] = useState(false);
 
   const handleClose = () => {
@@ -24,9 +46,10 @@ export function CalibrationWizard({ onClose }: Props) {
       if (!confirm('Calibration is not complete. Are you sure you want to exit?')) {
         return;
       }
-      // Ensure pen is up before closing
+      // Ensure pen is safely lifted before exiting
       penUp().catch(() => {});
     }
+    clearPlotProgress();
     onClose();
   };
 
@@ -34,11 +57,14 @@ export function CalibrationWizard({ onClose }: Props) {
     setIsLoading(true);
     setError(null);
     try {
-      // Move to test position (50mm, 50mm)
-      await moveTo(50, 50);
+      // ALWAYS lift the pen first before moving across the bed
+      await penUp();
+      setPenIsDown(false);
+      // Move to the verified safe center of A4 paper with negative Y
+      await moveTo(CALIBRATION_MACHINE_X, CALIBRATION_MACHINE_Y);
       setCurrentStep(3);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to move to test position');
+      setError(formatErrorMessage(err, 'Failed to move to calibration position'));
     } finally {
       setIsLoading(false);
     }
@@ -51,22 +77,32 @@ export function CalibrationWizard({ onClose }: Props) {
       await penDown();
       setPenIsDown(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to lower pen');
+      setError(formatErrorMessage(err, 'Failed to lower pen'));
     } finally {
       setIsLoading(false);
     }
   };
 
-  const handlePenUp = async () => {
+  const handlePenUp = async (): Promise<boolean> => {
     setIsLoading(true);
     setError(null);
     try {
       await penUp();
       setPenIsDown(false);
+      return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to raise pen');
+      setError(formatErrorMessage(err, 'Failed to raise pen'));
+      return false;
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handlePenAdjusted = async () => {
+    const lifted = await handlePenUp();
+    if (lifted) {
+      setHasDrawnTest(false);
+      setCurrentStep(4);
     }
   };
 
@@ -74,13 +110,16 @@ export function CalibrationWizard({ onClose }: Props) {
     setIsLoading(true);
     setError(null);
     try {
-      // Draw a 10mm square with X pattern for calibration test
+      // Ensure executor maps SVG coordinates onto A4 paper so the 10mm square
+      // lands directly at the paper center (machine X=185, Y=-148.5)
+      setCanvasSize(A4_WIDTH_MM, A4_HEIGHT_MM);
+
       const size = 10;
-      const startX = 50;
-      const startY = 50;
+      const startX = CALIBRATION_SVG_CENTER_X - size / 2; // 100 mm
+      const startY = CALIBRATION_SVG_CENTER_Y - size / 2; // 143.5 mm
 
       const testCommands: PlotCommand[] = [
-        // Draw square
+        // Square outline
         { type: 'pen_up' },
         { type: 'move', x: startX, y: startY },
         { type: 'pen_down' },
@@ -88,7 +127,7 @@ export function CalibrationWizard({ onClose }: Props) {
         { type: 'line', x: startX + size, y: startY + size },
         { type: 'line', x: startX, y: startY + size },
         { type: 'line', x: startX, y: startY },
-        // Draw X
+        // Diagonals (X)
         { type: 'pen_up' },
         { type: 'move', x: startX, y: startY },
         { type: 'pen_down' },
@@ -100,35 +139,43 @@ export function CalibrationWizard({ onClose }: Props) {
         { type: 'pen_up' },
       ];
 
-      await startPlot(testCommands, 'calibration');
-      setTestResult('pending');
+      const completed = await startPlot(testCommands, 'calibration');
+      if (completed) {
+        setHasDrawnTest(true);
+      } else {
+        setError('Calibration test pattern was cancelled.');
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to draw test pattern');
+      setError(formatErrorMessage(err, 'Failed to draw calibration test pattern'));
     } finally {
       setIsLoading(false);
     }
   };
 
   const handleTestSuccess = () => {
-    setTestResult('success');
+    clearPlotProgress();
     setCurrentStep(5);
   };
 
   const handleTestRetry = () => {
-    setTestResult('retry');
+    clearPlotProgress();
+    setHasDrawnTest(false);
     setCurrentStep(3);
     setPenIsDown(false);
   };
 
   const handleComplete = async () => {
-    // Ensure pen is up and return home
+    setIsLoading(true);
     try {
       await penUp();
       await home();
     } catch {
-      // Ignore errors on completion
+      // Best effort return home on completion
+    } finally {
+      setIsLoading(false);
+      clearPlotProgress();
+      onClose();
     }
-    onClose();
   };
 
   const renderStepIndicator = () => {
@@ -186,14 +233,14 @@ export function CalibrationWizard({ onClose }: Props) {
           padding: 12,
           marginBottom: 16,
           display: 'flex',
-          alignItems: 'center',
+          alignItems: 'flex-start',
           gap: 8,
           color: 'var(--color-error)',
           fontSize: '0.875rem',
         }}
       >
-        <AlertCircle size={16} />
-        {error}
+        <AlertCircle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+        <span>{error}</span>
       </div>
     );
   };
@@ -206,8 +253,8 @@ export function CalibrationWizard({ onClose }: Props) {
           Pen Height Calibration
         </h3>
         <p style={{ color: 'var(--color-text-secondary)', marginBottom: 16, fontSize: '0.875rem' }}>
-          This wizard will help you adjust your pen height for optimal plotting. The pen will move
-          to a test position where you can physically adjust its height.
+          This wizard will move the pen to the center of an A4 sheet (machine coordinates X: 185 mm,
+          Y: -148.5 mm) so you can physically adjust its height and draw a small verification mark.
         </p>
 
         <div
@@ -222,8 +269,8 @@ export function CalibrationWizard({ onClose }: Props) {
             Before starting, make sure:
           </div>
           <ul style={{ paddingLeft: 20, color: 'var(--color-text-secondary)', fontSize: '0.875rem' }}>
-            <li style={{ marginBottom: 4 }}>Paper is loaded on the plotter bed</li>
-            <li style={{ marginBottom: 4 }}>Pen is installed in the pen holder</li>
+            <li style={{ marginBottom: 4 }}>A4 paper is placed flush against the back-right corner of the bed</li>
+            <li style={{ marginBottom: 4 }}>Plotter has been homed and a pen is installed in the holder</li>
             <li>You can reach the thumbscrew to adjust pen height</li>
           </ul>
         </div>
@@ -240,17 +287,17 @@ export function CalibrationWizard({ onClose }: Props) {
     </>
   );
 
-  // Step 2: Move to test position
+  // Step 2: Move to safe test position on A4 paper
   const renderStep2 = () => (
     <>
       <div className="dialog-content">
         {renderError()}
         <h3 style={{ marginBottom: 12, fontSize: '1rem', fontWeight: 600, color: 'var(--color-text-primary)' }}>
-          Moving to Test Position
+          Move to A4 Paper Center
         </h3>
         <p style={{ color: 'var(--color-text-secondary)', marginBottom: 16, fontSize: '0.875rem' }}>
-          The pen will now move to the center of the paper (50mm, 50mm from home) where you can
-          adjust its height.
+          The plotter will raise the pen and move safely to the center of A4 paper at machine
+          coordinates <strong>X: {CALIBRATION_MACHINE_X} mm, Y: {CALIBRATION_MACHINE_Y} mm</strong>.
         </p>
 
         {isLoading && (
@@ -264,7 +311,7 @@ export function CalibrationWizard({ onClose }: Props) {
             }}
           >
             <Loader2 size={24} className="animate-spin" style={{ color: 'var(--color-primary)' }} />
-            <span style={{ color: 'var(--color-text-primary)' }}>Moving pen to test position...</span>
+            <span style={{ color: 'var(--color-text-primary)' }}>Moving pen to paper center...</span>
           </div>
         )}
       </div>
@@ -280,12 +327,14 @@ export function CalibrationWizard({ onClose }: Props) {
     </>
   );
 
-  // Step 3: Adjust pen height (key step)
+  // Step 3: Adjust pen height
   const renderStep3 = () => (
     <>
       <div className="dialog-content">
         {renderError()}
-        <h3 style={{ marginBottom: 12, fontSize: '1rem', fontWeight: 600, color: 'var(--color-text-primary)' }}>Adjust Pen Height</h3>
+        <h3 style={{ marginBottom: 12, fontSize: '1rem', fontWeight: 600, color: 'var(--color-text-primary)' }}>
+          Adjust Pen Height
+        </h3>
 
         <div
           style={{
@@ -303,7 +352,7 @@ export function CalibrationWizard({ onClose }: Props) {
             Pen is {penIsDown ? 'DOWN' : 'UP'}
           </span>
           {penIsDown ? (
-            <button className="btn btn-secondary" onClick={handlePenUp} disabled={isLoading}>
+            <button className="btn btn-secondary" onClick={() => void handlePenUp()} disabled={isLoading}>
               <ChevronUp size={16} />
               Lift Pen
             </button>
@@ -314,7 +363,7 @@ export function CalibrationWizard({ onClose }: Props) {
           )}
         </div>
 
-        {penIsDown && (
+        {penIsDown ? (
           <div
             style={{
               background: 'var(--color-bg)',
@@ -337,19 +386,17 @@ export function CalibrationWizard({ onClose }: Props) {
                 <strong>Loosen</strong> the thumbscrew on the pen holder
               </li>
               <li style={{ marginBottom: 8 }}>
-                <strong>Slide the pen down</strong> until it just touches the paper
+                <strong>Slide the pen down</strong> until the tip just touches the paper
               </li>
               <li style={{ marginBottom: 8 }}>
-                Apply <strong>slight pressure</strong> for good ink contact
+                Apply <strong>slight pressure</strong> for clean ink contact
               </li>
               <li>
                 <strong>Tighten</strong> the thumbscrew to lock the position
               </li>
             </ol>
           </div>
-        )}
-
-        {!penIsDown && (
+        ) : (
           <p style={{ color: 'var(--color-text-secondary)', fontSize: '0.875rem' }}>
             Lower the pen to begin adjusting its height. The pen will stay down while you make
             adjustments.
@@ -362,9 +409,7 @@ export function CalibrationWizard({ onClose }: Props) {
         </button>
         <button
           className="btn btn-primary"
-          onClick={() => {
-            handlePenUp().then(() => setCurrentStep(4));
-          }}
+          onClick={handlePenAdjusted}
           disabled={isLoading || !penIsDown}
         >
           Pen is Adjusted
@@ -379,10 +424,12 @@ export function CalibrationWizard({ onClose }: Props) {
     <>
       <div className="dialog-content">
         {renderError()}
-        <h3 style={{ marginBottom: 12, fontSize: '1rem', fontWeight: 600, color: 'var(--color-text-primary)' }}>Draw Test Mark</h3>
+        <h3 style={{ marginBottom: 12, fontSize: '1rem', fontWeight: 600, color: 'var(--color-text-primary)' }}>
+          Draw Test Mark
+        </h3>
         <p style={{ color: 'var(--color-text-secondary)', marginBottom: 16, fontSize: '0.875rem' }}>
-          A small test pattern (10mm square with X) will be drawn to verify the pen makes proper
-          contact with the paper.
+          A 10 mm square with an X will be drawn at the center of the A4 paper (X: 185 mm,
+          Y: -148.5 mm) to verify clean pen contact.
         </p>
 
         <div
@@ -395,8 +442,7 @@ export function CalibrationWizard({ onClose }: Props) {
             justifyContent: 'center',
           }}
         >
-          {/* Test pattern preview */}
-          <svg width="80" height="80" viewBox="0 0 80 80" style={{ opacity: 0.6 }}>
+          <svg width="80" height="80" viewBox="0 0 80 80" style={{ opacity: 0.7 }}>
             <rect
               x="10"
               y="10"
@@ -426,15 +472,15 @@ export function CalibrationWizard({ onClose }: Props) {
           </div>
         )}
 
-        {!isLoading && testResult === 'pending' && (
+        {!isLoading && (
           <div style={{ textAlign: 'center' }}>
             <button className="btn btn-primary" onClick={handleDrawTestPattern}>
-              Draw Test Pattern
+              {hasDrawnTest ? 'Draw Test Pattern Again' : 'Draw Test Pattern'}
             </button>
           </div>
         )}
 
-        {!isLoading && testResult === 'pending' && (
+        {!isLoading && hasDrawnTest && (
           <div style={{ marginTop: 16 }}>
             <p
               style={{
@@ -444,7 +490,7 @@ export function CalibrationWizard({ onClose }: Props) {
                 textAlign: 'center',
               }}
             >
-              Did the test mark draw correctly?
+              Did the test mark draw cleanly?
             </p>
             <div className="flex gap-2 justify-center">
               <button className="btn btn-secondary" onClick={handleTestRetry}>
@@ -488,7 +534,7 @@ export function CalibrationWizard({ onClose }: Props) {
           Calibration Complete!
         </h3>
         <p style={{ color: 'var(--color-text-secondary)', fontSize: '0.875rem' }}>
-          Your pen is now calibrated and ready for plotting.
+          Your pen is calibrated and ready for plotting.
         </p>
         <p
           style={{
@@ -498,12 +544,12 @@ export function CalibrationWizard({ onClose }: Props) {
             fontStyle: 'italic',
           }}
         >
-          Tip: If you change pens, run calibration again.
+          Tip: If you swap to a different pen, run calibration again.
         </p>
       </div>
       <div className="dialog-footer" style={{ justifyContent: 'center' }}>
-        <button className="btn btn-primary" onClick={handleComplete}>
-          Done
+        <button className="btn btn-primary" onClick={handleComplete} disabled={isLoading}>
+          {isLoading ? 'Returning Home...' : 'Done'}
         </button>
       </div>
     </>

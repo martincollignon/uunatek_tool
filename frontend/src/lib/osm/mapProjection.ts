@@ -19,8 +19,9 @@ export interface PaperSize {
  * Convert latitude/longitude to Web Mercator projection (normalized 0-1)
  */
 function latLonToMercator(lat: number, lon: number): Point {
+  const clampedLat = Math.max(-85.05112878, Math.min(85.05112878, lat));
   const x = (lon + 180) / 360;
-  const latRad = (lat * Math.PI) / 180;
+  const latRad = (clampedLat * Math.PI) / 180;
   const y = (1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2;
   return { x, y };
 }
@@ -58,9 +59,12 @@ export function latLonToMm(
   const mercator = latLonToMercator(lat, lon);
   const bounds = calculateMercatorBounds(bbox);
 
-  // Calculate position within bounds (0-1)
-  const normalizedX = (mercator.x - bounds.minX) / (bounds.maxX - bounds.minX);
-  const normalizedY = (mercator.y - bounds.minY) / (bounds.maxY - bounds.minY);
+  const spanX = bounds.maxX - bounds.minX;
+  const spanY = bounds.maxY - bounds.minY;
+
+  // Guard against degenerate zero-width or zero-height bounding boxes
+  const normalizedX = spanX === 0 ? 0.5 : (mercator.x - bounds.minX) / spanX;
+  const normalizedY = spanY === 0 ? 0.5 : (mercator.y - bounds.minY) / spanY;
 
   // Scale to paper dimensions
   const paperX = normalizedX * paperSize.widthMm;
@@ -77,8 +81,19 @@ export function calculateOptimalPaperSize(
   maxWidthMm: number,
   maxHeightMm: number
 ): PaperSize {
+  if (bbox.north === bbox.south || bbox.east === bbox.west) {
+    return { widthMm: maxWidthMm, heightMm: maxHeightMm };
+  }
+
   const bounds = calculateMercatorBounds(bbox);
-  const aspectRatio = (bounds.maxX - bounds.minX) / (bounds.maxY - bounds.minY);
+  const spanX = bounds.maxX - bounds.minX;
+  const spanY = bounds.maxY - bounds.minY;
+
+  if (spanX <= 0 || spanY <= 0) {
+    return { widthMm: maxWidthMm, heightMm: maxHeightMm };
+  }
+
+  const aspectRatio = spanX / spanY;
 
   let widthMm = maxWidthMm;
   let heightMm = maxHeightMm;

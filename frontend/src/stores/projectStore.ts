@@ -44,10 +44,11 @@ export const useProjectStore = create<ProjectState>((set) => ({
         throw new Error('Project not found');
       }
       set({ currentProject: project, isLoading: false });
-    } catch (err: any) {
-      const errorMessage = err?.message === 'Project not found'
-        ? 'Project not found'
-        : 'Failed to load project';
+    } catch (err: unknown) {
+      const errorMessage =
+        err instanceof Error && err.message === 'Project not found'
+          ? 'Project not found'
+          : 'Failed to load project';
       console.error('Failed to load project:', err);
       set({ error: errorMessage, isLoading: false });
       throw err;

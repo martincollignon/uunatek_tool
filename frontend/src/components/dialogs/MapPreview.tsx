@@ -19,15 +19,34 @@ interface Props {
 }
 
 /**
+ * Component to sync Leaflet map view when center/zoom props change
+ */
+function MapViewUpdater({ center, zoom }: { center: [number, number]; zoom: number }) {
+  const map = useMap();
+  const [lat, lon] = center;
+
+  useEffect(() => {
+    map.setView([lat, lon], zoom);
+  }, [map, lat, lon, zoom]);
+
+  return null;
+}
+
+/**
  * Component to track and display map bounds
  */
 function BoundsTracker({ onBoundsChange }: { onBoundsChange: Props['onBoundsChange'] }) {
   const map = useMap();
+  const onBoundsChangeRef = useRef(onBoundsChange);
+
+  useEffect(() => {
+    onBoundsChangeRef.current = onBoundsChange;
+  }, [onBoundsChange]);
 
   useEffect(() => {
     const updateBounds = () => {
       const bounds = map.getBounds();
-      onBoundsChange({
+      onBoundsChangeRef.current({
         south: bounds.getSouth(),
         north: bounds.getNorth(),
         west: bounds.getWest(),
@@ -46,26 +65,33 @@ function BoundsTracker({ onBoundsChange }: { onBoundsChange: Props['onBoundsChan
       map.off('moveend', updateBounds);
       map.off('zoomend', updateBounds);
     };
-  }, [map, onBoundsChange]);
+  }, [map]);
 
   return null;
 }
 
 export function MapPreview({ center, zoom, onBoundsChange }: Props) {
-  const mapRef = useRef<L.Map | null>(null);
-
   return (
-    <div style={{ height: '300px', width: '100%', borderRadius: 'var(--radius-md)', overflow: 'hidden', border: '1px solid var(--color-border)' }}>
+    <div
+      style={{
+        position: 'relative',
+        height: '300px',
+        width: '100%',
+        borderRadius: 'var(--radius-md)',
+        overflow: 'hidden',
+        border: '1px solid var(--color-border)',
+      }}
+    >
       <MapContainer
         center={center}
         zoom={zoom}
         style={{ height: '100%', width: '100%' }}
-        ref={mapRef}
       >
         <TileLayer
           attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
           url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
         />
+        <MapViewUpdater center={center} zoom={zoom} />
         <BoundsTracker onBoundsChange={onBoundsChange} />
       </MapContainer>
       <div

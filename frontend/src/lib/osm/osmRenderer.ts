@@ -146,6 +146,10 @@ function renderBuilding(coords: Point[], style: MapStyle): SVGPath[] {
  * Render water features
  */
 function renderWater(coords: Point[], style: MapStyle): SVGPath[] {
+  if (style.waterStyle === 'none') {
+    return [];
+  }
+
   const paths: SVGPath[] = [];
 
   // Check if this is a closed polygon (area) or open polyline (river/stream)
@@ -226,27 +230,45 @@ function renderRailway(coords: Point[]): SVGPath[] {
 }
 
 /**
- * Generate crosshatch pattern for polygons
+ * Generate crosshatch pattern for polygons using two angled sets of hatch lines (+45° and -45°)
  */
 function generateCrosshatch(coords: Point[], spacing: number): SVGPath[] {
+  if (spacing <= 0 || coords.length < 3) return [];
+
   const paths: SVGPath[] = [];
+  const angles = [Math.PI / 4, -Math.PI / 4];
 
-  // Find bounding box
-  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-  for (const p of coords) {
-    minX = Math.min(minX, p.x);
-    maxX = Math.max(maxX, p.x);
-    minY = Math.min(minY, p.y);
-    maxY = Math.max(maxY, p.y);
-  }
+  for (const angle of angles) {
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
 
-  // Generate horizontal lines
-  for (let y = minY; y <= maxY; y += spacing) {
-    const intersections = findLineIntersections(coords, minX, y, maxX, y);
-    for (let i = 0; i < intersections.length; i += 2) {
-      if (i + 1 < intersections.length) {
+    // Rotate polygon by -angle so hatch lines become horizontal scanlines
+    const rotated: Point[] = coords.map((p) => ({
+      x: p.x * cos + p.y * sin,
+      y: -p.x * sin + p.y * cos,
+    }));
+
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const p of rotated) {
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+
+    for (let y = minY + spacing / 2; y < maxY; y += spacing) {
+      const intersections = findLineIntersections(rotated, y);
+      for (let i = 0; i + 1 < intersections.length; i += 2) {
+        const a = intersections[i];
+        const b = intersections[i + 1];
+
+        // Rotate endpoints back by +angle
+        const x1 = a.x * cos - a.y * sin;
+        const y1 = a.x * sin + a.y * cos;
+        const x2 = b.x * cos - b.y * sin;
+        const y2 = b.x * sin + b.y * cos;
+
         paths.push({
-          d: `M ${intersections[i].x.toFixed(3)} ${intersections[i].y.toFixed(3)} L ${intersections[i + 1].x.toFixed(3)} ${intersections[i + 1].y.toFixed(3)}`,
+          d: `M ${x1.toFixed(3)} ${y1.toFixed(3)} L ${x2.toFixed(3)} ${y2.toFixed(3)}`,
           stroke: '#000000',
           strokeWidth: 0.1,
         });
@@ -258,31 +280,46 @@ function generateCrosshatch(coords: Point[], spacing: number): SVGPath[] {
 }
 
 /**
- * Generate wave pattern for water bodies
+ * Generate wavy line pattern for water bodies
  */
 function generateWavePattern(coords: Point[], spacing: number): SVGPath[] {
+  if (spacing <= 0 || coords.length < 3) return [];
+
   const paths: SVGPath[] = [];
 
-  // Find bounding box
-  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  // Find vertical bounds
+  let minY = Infinity;
+  let maxY = -Infinity;
   for (const p of coords) {
-    minX = Math.min(minX, p.x);
-    maxX = Math.max(maxX, p.x);
-    minY = Math.min(minY, p.y);
-    maxY = Math.max(maxY, p.y);
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
   }
 
-  // Generate wavy horizontal lines
-  for (let y = minY; y <= maxY; y += spacing) {
-    const intersections = findLineIntersections(coords, minX, y, maxX, y);
-    for (let i = 0; i < intersections.length; i += 2) {
-      if (i + 1 < intersections.length) {
-        paths.push({
-          d: `M ${intersections[i].x.toFixed(3)} ${intersections[i].y.toFixed(3)} L ${intersections[i + 1].x.toFixed(3)} ${intersections[i + 1].y.toFixed(3)}`,
-          stroke: '#0066cc',
-          strokeWidth: 0.1,
-        });
+  const amplitude = Math.min(spacing * 0.25, 0.8);
+  const wavelength = Math.max(spacing * 1.5, 2);
+  const step = Math.min(0.5, wavelength / 8);
+
+  // Generate sinusoidal wavy horizontal lines clipped to polygon spans
+  for (let y = minY + spacing / 2; y < maxY; y += spacing) {
+    const intersections = findLineIntersections(coords, y);
+    for (let i = 0; i + 1 < intersections.length; i += 2) {
+      const startX = intersections[i].x;
+      const endX = intersections[i + 1].x;
+      if (endX - startX < 0.2) continue;
+
+      const commands: string[] = [];
+      for (let x = startX; x < endX; x += step) {
+        const wy = y + Math.sin((x / wavelength) * Math.PI * 2) * amplitude;
+        commands.push(`${commands.length === 0 ? 'M' : 'L'} ${x.toFixed(3)} ${wy.toFixed(3)}`);
       }
+      const endWy = y + Math.sin((endX / wavelength) * Math.PI * 2) * amplitude;
+      commands.push(`L ${endX.toFixed(3)} ${endWy.toFixed(3)}`);
+
+      paths.push({
+        d: commands.join(' '),
+        stroke: '#0066cc',
+        strokeWidth: 0.1,
+      });
     }
   }
 
@@ -290,58 +327,28 @@ function generateWavePattern(coords: Point[], spacing: number): SVGPath[] {
 }
 
 /**
- * Find intersections of a horizontal line with a polygon
+ * Find intersections of a horizontal scanline at y with a closed polygon.
+ * Uses the half-open edge rule (y1 <= y < y2 || y2 <= y < y1) to avoid
+ * double-counting shared polygon vertices and skip horizontal edges.
  */
-function findLineIntersections(
-  polygon: Point[],
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number
-): Point[] {
+function findLineIntersections(polygon: Point[], y: number): Point[] {
   const intersections: Point[] = [];
 
   for (let i = 0; i < polygon.length - 1; i++) {
     const p1 = polygon[i];
     const p2 = polygon[i + 1];
 
-    const intersection = lineSegmentIntersection(x1, y1, x2, y2, p1.x, p1.y, p2.x, p2.y);
-    if (intersection) {
-      intersections.push(intersection);
+    if ((p1.y <= y && y < p2.y) || (p2.y <= y && y < p1.y)) {
+      const t = (y - p1.y) / (p2.y - p1.y);
+      intersections.push({
+        x: p1.x + t * (p2.x - p1.x),
+        y,
+      });
     }
   }
 
   // Sort by x coordinate
   return intersections.sort((a, b) => a.x - b.x);
-}
-
-/**
- * Calculate intersection point of two line segments
- */
-function lineSegmentIntersection(
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
-  x3: number,
-  y3: number,
-  x4: number,
-  y4: number
-): Point | null {
-  const denom = (y4 - y3) * (x2 - x1) - (x4 - x3) * (y2 - y1);
-  if (denom === 0) return null;
-
-  const ua = ((x4 - x3) * (y1 - y3) - (y4 - y3) * (x1 - x3)) / denom;
-  const ub = ((x2 - x1) * (y1 - y3) - (y2 - y1) * (x1 - x3)) / denom;
-
-  if (ua >= 0 && ua <= 1 && ub >= 0 && ub <= 1) {
-    return {
-      x: x1 + ua * (x2 - x1),
-      y: y1 + ua * (y2 - y1),
-    };
-  }
-
-  return null;
 }
 
 /**

@@ -7,7 +7,7 @@ interface ThemeState {
   theme: ThemeType;
   effectiveTheme: 'dark' | 'light';
   setTheme: (theme: ThemeType) => void;
-  initTheme: () => void;
+  initTheme: () => () => void;
 }
 
 const getSystemTheme = (): 'dark' | 'light' => {
@@ -16,8 +16,13 @@ const getSystemTheme = (): 'dark' | 'light' => {
 };
 
 const applyTheme = (theme: 'dark' | 'light') => {
-  document.documentElement.setAttribute('data-theme', theme);
+  if (typeof document !== 'undefined') {
+    document.documentElement.setAttribute('data-theme', theme);
+  }
 };
+
+// Track active mediaQuery listener so initTheme is idempotent across HMR reloads
+let cleanupMediaListener: (() => void) | null = null;
 
 export const useThemeStore = create<ThemeState>()(
   persist(
@@ -32,6 +37,12 @@ export const useThemeStore = create<ThemeState>()(
       },
 
       initTheme: () => {
+        // Clean up any previously registered listener to avoid leaks on HMR
+        if (cleanupMediaListener) {
+          cleanupMediaListener();
+          cleanupMediaListener = null;
+        }
+
         const { theme } = get();
         const effectiveTheme = theme === 'system' ? getSystemTheme() : theme;
         set({ effectiveTheme });
@@ -41,8 +52,8 @@ export const useThemeStore = create<ThemeState>()(
         if (typeof window !== 'undefined') {
           const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
           const handleChange = (e: MediaQueryListEvent) => {
-            const { theme } = get();
-            if (theme === 'system') {
+            const { theme: currentTheme } = get();
+            if (currentTheme === 'system') {
               const newEffectiveTheme = e.matches ? 'dark' : 'light';
               set({ effectiveTheme: newEffectiveTheme });
               applyTheme(newEffectiveTheme);
@@ -51,11 +62,17 @@ export const useThemeStore = create<ThemeState>()(
 
           mediaQuery.addEventListener('change', handleChange);
 
-          // Return cleanup function
-          return () => {
+          const cleanup = () => {
             mediaQuery.removeEventListener('change', handleChange);
+            if (cleanupMediaListener === cleanup) {
+              cleanupMediaListener = null;
+            }
           };
+          cleanupMediaListener = cleanup;
+          return cleanup;
         }
+
+        return () => {};
       },
     }),
     {

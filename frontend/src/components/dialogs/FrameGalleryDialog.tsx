@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { X } from 'lucide-react';
 import { createSimpleFrame, createDoubleFrame, createRoundedFrame, createOvalFrame } from '../../utils/frameGenerator';
 import {
@@ -56,13 +56,13 @@ const FRAME_TEMPLATES: FrameTemplate[] = [
   { id: 'dots', name: 'Dots', category: 'patterns', icon: '• • •', createFn: createDotsFrame },
   { id: 'greekkey', name: 'Greek Key', category: 'patterns', icon: '┌┐└┘', createFn: createGreekKeyFrame },
 
-  // Fill patterns (Neo-Brutalist/Memphis style)
-  { id: 'polkadot', name: 'Polka Dot', category: 'fills', icon: '• •', createFn: createPolkaDotFill },
-  { id: 'diagonal', name: 'Diagonal Stripe', category: 'fills', icon: '/ /', createFn: createDiagonalStripeFill },
-  { id: 'chevron-fill', name: 'Chevron', category: 'fills', icon: '⋁⋁', createFn: createChevronFill },
+  // Fill patterns (Neo-Brutalist/Memphis style) - canonical IDs matching fillPatterns.ts
+  { id: 'polka-dot', name: 'Polka Dot', category: 'fills', icon: '• •', createFn: createPolkaDotFill },
+  { id: 'diagonal-stripe', name: 'Diagonal Stripe', category: 'fills', icon: '/ /', createFn: createDiagonalStripeFill },
+  { id: 'chevron', name: 'Chevron', category: 'fills', icon: '⋁⋁', createFn: createChevronFill },
   { id: 'checkerboard', name: 'Checkerboard', category: 'fills', icon: '▦', createFn: createCheckerboardFill },
-  { id: 'graph', name: 'Graph Grid', category: 'fills', icon: '⊞', createFn: createGraphGridFill },
-  { id: 'plus', name: 'Plus Grid', category: 'fills', icon: '+ +', createFn: createPlusGridFill },
+  { id: 'graph-grid', name: 'Graph Grid', category: 'fills', icon: '⊞', createFn: createGraphGridFill },
+  { id: 'plus-grid', name: 'Plus Grid', category: 'fills', icon: '+ +', createFn: createPlusGridFill },
   { id: 'squiggle', name: 'Squiggle', category: 'fills', icon: '∿', createFn: createSquiggleFill },
 ];
 
@@ -89,56 +89,87 @@ export function FrameGalleryDialog({
   const [rotation, setRotation] = useState(0);
   const [spacingMm, setSpacingMm] = useState(4); // Pattern spacing for fills
 
+  useEffect(() => {
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleEscape);
+    return () => window.removeEventListener('keydown', handleEscape);
+  }, [onClose]);
+
   const filteredFrames = FRAME_TEMPLATES.filter(
     (frame) => selectedCategory === 'all' || frame.category === selectedCategory
   );
 
-  // Detect the innermost border margin from existing rectangles on canvas
+  // Detect the innermost border margin from existing frame objects (rects, paths, ellipses, groups) on canvas
   const detectBorderMargin = (): number => {
     if (!canvas) return 10; // Default if no canvas provided
 
     const SCALE = 3; // pixels per mm
-    let minMargin = 10; // Default border margin
+    let detectedMargin: number | null = null;
 
     // Get all objects on canvas
     const objects = canvas.getObjects();
 
-    // Look for rectangles that might be borders
     for (const obj of objects) {
-      if (obj.type === 'rect' || obj.type === 'path') {
-        // Calculate the margin from the edge
-        // A border rect typically has left/top near 0 and width/height near canvas size
-        const left = (obj.left || 0) / SCALE;
-        const top = (obj.top || 0) / SCALE;
-        const width = ((obj.width || 0) * (obj.scaleX || 1)) / SCALE;
-        const height = ((obj.height || 0) * (obj.scaleY || 1)) / SCALE;
+      // Ignore existing fill patterns when detecting border frames
+      if ((obj as any).fillPatternType) continue;
 
-        // Check if this looks like a border (close to edges and nearly full canvas size)
-        const isLikelyBorder =
-          left < 5 && // Near left edge
-          top < 5 && // Near top edge
-          width > canvasWidthMm * 0.8 && // At least 80% of canvas width
-          height > canvasHeightMm * 0.8; // At least 80% of canvas height
+      const isFrameType =
+        obj.type === 'rect' ||
+        obj.type === 'path' ||
+        obj.type === 'ellipse' ||
+        obj.type === 'group';
 
-        if (isLikelyBorder) {
-          // Calculate margin from all four sides
-          const leftMargin = left;
-          const topMargin = top;
-          const rightMargin = canvasWidthMm - (left + width);
-          const bottomMargin = canvasHeightMm - (top + height);
+      if (!isFrameType) continue;
 
-          // Find the maximum margin (innermost border)
-          const maxMargin = Math.max(leftMargin, topMargin, rightMargin, bottomMargin);
+      // Compute bounding rect in canvas coordinates regardless of originX/originY
+      const rect =
+        typeof obj.getBoundingRect === 'function'
+          ? obj.getBoundingRect()
+          : {
+              left: obj.left || 0,
+              top: obj.top || 0,
+              width: (obj.width || 0) * (obj.scaleX || 1),
+              height: (obj.height || 0) * (obj.scaleY || 1),
+            };
 
-          // Update minMargin if we found a larger border
-          if (maxMargin > minMargin) {
-            minMargin = maxMargin;
-          }
+      const left = rect.left / SCALE;
+      const top = rect.top / SCALE;
+      const width = rect.width / SCALE;
+      const height = rect.height / SCALE;
+
+      const isExplicitFrame = Boolean((obj as any).data?.isFrame);
+      const maxReasonableMargin = Math.min(canvasWidthMm, canvasHeightMm) * 0.35;
+
+      // Check if this looks like a border frame (supports 5mm, 10mm+, and Group frames)
+      const isLikelyBorder =
+        isExplicitFrame ||
+        (left >= -1 &&
+          top >= -1 &&
+          left <= maxReasonableMargin &&
+          top <= maxReasonableMargin &&
+          width >= canvasWidthMm * 0.5 &&
+          height >= canvasHeightMm * 0.5);
+
+      if (isLikelyBorder) {
+        const leftMargin = Math.max(0, left);
+        const topMargin = Math.max(0, top);
+        const rightMargin = Math.max(0, canvasWidthMm - (left + width));
+        const bottomMargin = Math.max(0, canvasHeightMm - (top + height));
+
+        const maxMargin = Math.max(leftMargin, topMargin, rightMargin, bottomMargin);
+
+        if (maxMargin > 0 && maxMargin < Math.min(canvasWidthMm, canvasHeightMm) / 2) {
+          detectedMargin =
+            detectedMargin === null ? maxMargin : Math.max(detectedMargin, maxMargin);
         }
       }
     }
 
-    return minMargin;
+    return detectedMargin ?? 10;
   };
 
   const handleAddFrame = () => {
@@ -188,6 +219,7 @@ export function FrameGalleryDialog({
         frame.set('fillPatternBorderMargin', detectedBorderMargin);
         frame.set('fillPatternStroke', strokeColor);
         frame.set('fillPatternStrokeWidth', strokeWidthMm);
+        frame.set('fillPatternDrawBorder', drawBorder);
       }
     } else {
       // Pattern frames use patternFrames options
@@ -211,11 +243,17 @@ export function FrameGalleryDialog({
 
   return (
     <div className="dialog-overlay" onClick={onClose}>
-      <div className="dialog frame-gallery-dialog" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="dialog frame-gallery-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="frame-gallery-dialog-title"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header */}
         <div className="dialog-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h2 className="dialog-title">Add Frame</h2>
-          <button className="btn btn-icon" onClick={onClose} title="Close">
+          <h2 id="frame-gallery-dialog-title" className="dialog-title">Add Frame</h2>
+          <button className="btn btn-icon" onClick={onClose} title="Close" aria-label="Close">
             <X size={20} />
           </button>
         </div>
@@ -299,7 +337,6 @@ export function FrameGalleryDialog({
                 min="0.1"
                 max="5"
                 step="0.1"
-                disabled={!drawBorder}
               />
             </div>
 
@@ -311,7 +348,6 @@ export function FrameGalleryDialog({
                   value={strokeColor}
                   onChange={(e) => setStrokeColor(e.target.value)}
                   style={{ width: 50, height: 38, cursor: 'pointer' }}
-                  disabled={!drawBorder}
                 />
                 <input
                   type="text"
@@ -319,7 +355,6 @@ export function FrameGalleryDialog({
                   value={strokeColor}
                   onChange={(e) => setStrokeColor(e.target.value)}
                   placeholder="#000000"
-                  disabled={!drawBorder}
                 />
               </div>
             </div>

@@ -8,7 +8,7 @@ import {
   AlignHorizontalSpaceAround,
   AlignVerticalSpaceAround,
 } from 'lucide-react';
-import type { Canvas } from 'fabric';
+import type { Canvas, FabricObject } from 'fabric';
 import {
   alignLeft,
   alignCenterHorizontal,
@@ -23,8 +23,10 @@ import { useHistoryStore } from '../../stores/historyStore';
 
 interface AlignmentToolbarProps {
   canvas: Canvas | null;
-  selectedObject: any;
+  selectedObject: FabricObject | null;
+  /** Canvas width in Fabric pixels (widthMm * SCALE) */
   canvasWidth: number;
+  /** Canvas height in Fabric pixels (heightMm * SCALE) */
   canvasHeight: number;
 }
 
@@ -34,16 +36,19 @@ export function AlignmentToolbar({
   canvasWidth,
   canvasHeight,
 }: AlignmentToolbarProps) {
-  const { saveState } = useHistoryStore();
+  const saveState = useHistoryStore((state) => state.saveState);
 
-  const handleAlign = (alignFn: (canvas: Canvas, ...args: any[]) => void, ...args: any[]) => {
+  const handleAlign = <Args extends unknown[]>(
+    alignFn: (canvas: Canvas, ...args: Args) => void,
+    ...args: Args
+  ) => {
     if (!canvas) return;
     alignFn(canvas, ...args);
     saveState(canvas);
   };
 
   const hasSelection = selectedObject !== null;
-  const hasThreeOrMore = canvas && canvas.getActiveObjects().length >= 3;
+  const hasThreeOrMore = Boolean(canvas && canvas.getActiveObjects().length >= 3);
 
   return (
     <div
@@ -61,9 +66,10 @@ export function AlignmentToolbar({
       <div style={{ display: 'flex', gap: '2px' }}>
         <button
           className="btn btn-secondary btn-icon"
-          onClick={() => handleAlign(alignLeft, canvas!)}
+          onClick={() => handleAlign(alignLeft)}
           disabled={!hasSelection}
           title="Align Left"
+          aria-label="Align Left"
           style={{
             padding: '6px',
             opacity: hasSelection ? 1 : 0.5,
@@ -74,9 +80,10 @@ export function AlignmentToolbar({
         </button>
         <button
           className="btn btn-secondary btn-icon"
-          onClick={() => handleAlign(alignCenterHorizontal, canvas!, canvasWidth)}
+          onClick={() => handleAlign(alignCenterHorizontal, canvasWidth)}
           disabled={!hasSelection}
           title="Align Center Horizontally"
+          aria-label="Align Center Horizontally"
           style={{
             padding: '6px',
             opacity: hasSelection ? 1 : 0.5,
@@ -87,9 +94,10 @@ export function AlignmentToolbar({
         </button>
         <button
           className="btn btn-secondary btn-icon"
-          onClick={() => handleAlign(alignRight, canvas!)}
+          onClick={() => handleAlign(alignRight, canvasWidth)}
           disabled={!hasSelection}
           title="Align Right"
+          aria-label="Align Right"
           style={{
             padding: '6px',
             opacity: hasSelection ? 1 : 0.5,
@@ -113,9 +121,10 @@ export function AlignmentToolbar({
       <div style={{ display: 'flex', gap: '2px' }}>
         <button
           className="btn btn-secondary btn-icon"
-          onClick={() => handleAlign(alignTop, canvas!)}
+          onClick={() => handleAlign(alignTop)}
           disabled={!hasSelection}
           title="Align Top"
+          aria-label="Align Top"
           style={{
             padding: '6px',
             opacity: hasSelection ? 1 : 0.5,
@@ -126,9 +135,10 @@ export function AlignmentToolbar({
         </button>
         <button
           className="btn btn-secondary btn-icon"
-          onClick={() => handleAlign(alignMiddleVertical, canvas!, canvasHeight)}
+          onClick={() => handleAlign(alignMiddleVertical, canvasHeight)}
           disabled={!hasSelection}
           title="Align Middle Vertically"
+          aria-label="Align Middle Vertically"
           style={{
             padding: '6px',
             opacity: hasSelection ? 1 : 0.5,
@@ -139,9 +149,10 @@ export function AlignmentToolbar({
         </button>
         <button
           className="btn btn-secondary btn-icon"
-          onClick={() => handleAlign(alignBottom, canvas!)}
+          onClick={() => handleAlign(alignBottom, canvasHeight)}
           disabled={!hasSelection}
           title="Align Bottom"
+          aria-label="Align Bottom"
           style={{
             padding: '6px',
             opacity: hasSelection ? 1 : 0.5,
@@ -165,9 +176,10 @@ export function AlignmentToolbar({
       <div style={{ display: 'flex', gap: '2px' }}>
         <button
           className="btn btn-secondary btn-icon"
-          onClick={() => handleAlign(distributeHorizontally, canvas!)}
+          onClick={() => handleAlign(distributeHorizontally)}
           disabled={!hasThreeOrMore}
           title="Distribute Horizontally (3+ objects)"
+          aria-label="Distribute Horizontally"
           style={{
             padding: '6px',
             opacity: hasThreeOrMore ? 1 : 0.5,
@@ -178,9 +190,10 @@ export function AlignmentToolbar({
         </button>
         <button
           className="btn btn-secondary btn-icon"
-          onClick={() => handleAlign(distributeVertically, canvas!)}
+          onClick={() => handleAlign(distributeVertically)}
           disabled={!hasThreeOrMore}
           title="Distribute Vertically (3+ objects)"
+          aria-label="Distribute Vertically"
           style={{
             padding: '6px',
             opacity: hasThreeOrMore ? 1 : 0.5,

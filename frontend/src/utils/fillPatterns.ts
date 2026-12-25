@@ -8,7 +8,7 @@
  * using geometric line clipping (suitable for pen plotters).
  */
 
-import { Group, Path, Circle, Rect } from 'fabric';
+import { Group, Path, Circle, Rect, type FabricObject } from 'fabric';
 
 const SCALE = 3; // pixels per mm
 
@@ -201,6 +201,52 @@ function clipLineToBorderFrame(
 }
 
 /**
+ * Create an inner border rectangle at borderMarginMm when drawBorder is enabled
+ */
+function createInnerBorderRect(
+  adjustedWidth: number,
+  adjustedHeight: number,
+  borderMarginMm: number,
+  stroke: string,
+  strokeWidth: number
+): Rect | null {
+  const innerWidth = adjustedWidth - borderMarginMm * 2;
+  const innerHeight = adjustedHeight - borderMarginMm * 2;
+  if (innerWidth <= 0 || innerHeight <= 0) {
+    return null;
+  }
+  return new Rect({
+    left: borderMarginMm * SCALE,
+    top: borderMarginMm * SCALE,
+    width: innerWidth * SCALE,
+    height: innerHeight * SCALE,
+    stroke,
+    strokeWidth,
+    fill: '',
+    originX: 'left',
+    originY: 'top',
+  });
+}
+
+function createEmptyPatternGroup(
+  canvasWidthMm: number,
+  canvasHeightMm: number,
+  rotation: number
+): Group {
+  const group = new Group([], {
+    left: (canvasWidthMm * SCALE) / 2,
+    top: (canvasHeightMm * SCALE) / 2,
+    originX: 'center',
+    originY: 'center',
+    angle: rotation,
+    selectable: true,
+    excludeFromExport: false,
+  });
+  group.setCoords();
+  return group;
+}
+
+/**
  * Polka Dot Pattern - Uniform circles in a grid
  * Only places dots whose centers are within the border frame
  * Memphis style: small dots with generous spacing
@@ -213,8 +259,13 @@ export function createPolkaDotFill(options: FillPatternOptions): Group {
     spacingMm = 3,
     strokeWidth = 1,
     stroke = '#000000',
+    drawBorder = true,
     rotation = 0,
   } = options;
+
+  if (!Number.isFinite(spacingMm) || spacingMm <= 0) {
+    return createEmptyPatternGroup(canvasWidthMm, canvasHeightMm, rotation);
+  }
 
   // Calculate pattern dimensions needed to fill canvas when rotated
   const { width: adjustedWidth, height: adjustedHeight } = getPatternDimensionsForRotation(
@@ -223,7 +274,7 @@ export function createPolkaDotFill(options: FillPatternOptions): Group {
     rotation
   );
 
-  const objects: Circle[] = [];
+  const objects: FabricObject[] = [];
   const dotRadius = 0.6; // mm - small dots for Memphis look
   const gridSpacing = spacingMm * 1.8; // Generous spacing between dots
 
@@ -245,6 +296,17 @@ export function createPolkaDotFill(options: FillPatternOptions): Group {
     }
   }
 
+  if (drawBorder) {
+    const borderRect = createInnerBorderRect(
+      adjustedWidth,
+      adjustedHeight,
+      borderMarginMm,
+      stroke,
+      strokeWidth
+    );
+    if (borderRect) objects.push(borderRect);
+  }
+
   const group = new Group(objects, {
     left: (canvasWidthMm * SCALE) / 2,
     top: (canvasHeightMm * SCALE) / 2,
@@ -252,6 +314,7 @@ export function createPolkaDotFill(options: FillPatternOptions): Group {
     originY: 'center',
     angle: rotation,
     selectable: true,
+    excludeFromExport: false,
   });
 
   group.setCoords();
@@ -271,8 +334,13 @@ export function createDiagonalStripeFill(options: FillPatternOptions): Group {
     spacingMm = 3,
     strokeWidth = 1,
     stroke = '#000000',
+    drawBorder = true,
     rotation = 0,
   } = options;
+
+  if (!Number.isFinite(spacingMm) || spacingMm <= 0) {
+    return createEmptyPatternGroup(canvasWidthMm, canvasHeightMm, rotation);
+  }
 
   // Calculate pattern dimensions needed to fill canvas when rotated
   const { width: adjustedWidth, height: adjustedHeight } = getPatternDimensionsForRotation(
@@ -281,7 +349,7 @@ export function createDiagonalStripeFill(options: FillPatternOptions): Group {
     rotation
   );
 
-  const paths: Path[] = [];
+  const objects: FabricObject[] = [];
   const lineSpacing = spacingMm * 1.5; // Good spacing for Memphis look
 
   // Calculate diagonal lines that span the entire canvas
@@ -304,11 +372,22 @@ export function createDiagonalStripeFill(options: FillPatternOptions): Group {
     // Create path for each clipped segment
     for (const seg of clippedSegments) {
       const path = `M ${seg.x1 * SCALE} ${seg.y1 * SCALE} L ${seg.x2 * SCALE} ${seg.y2 * SCALE}`;
-      paths.push(new Path(path, { stroke, strokeWidth, fill: '' }));
+      objects.push(new Path(path, { stroke, strokeWidth, fill: '' }));
     }
   }
 
-  const group = new Group(paths, {
+  if (drawBorder) {
+    const borderRect = createInnerBorderRect(
+      adjustedWidth,
+      adjustedHeight,
+      borderMarginMm,
+      stroke,
+      strokeWidth
+    );
+    if (borderRect) objects.push(borderRect);
+  }
+
+  const group = new Group(objects, {
     left: (canvasWidthMm * SCALE) / 2,
     top: (canvasHeightMm * SCALE) / 2,
     originX: 'center',
@@ -335,9 +414,14 @@ export function createChevronFill(options: FillPatternOptions): Group {
     spacingMm = 4,
     strokeWidth = 1,
     stroke = '#000000',
+    drawBorder = true,
     rotation = 0,
     chevronGap = 0,
   } = options;
+
+  if (!Number.isFinite(spacingMm) || spacingMm <= 0) {
+    return createEmptyPatternGroup(canvasWidthMm, canvasHeightMm, rotation);
+  }
 
   // Calculate pattern dimensions needed to fill canvas when rotated
   const { width: adjustedWidth, height: adjustedHeight } = getPatternDimensionsForRotation(
@@ -346,7 +430,7 @@ export function createChevronFill(options: FillPatternOptions): Group {
     rotation
   );
 
-  const paths: Path[] = [];
+  const objects: FabricObject[] = [];
   const chevronWidth = spacingMm * 1.5; // Width of each V shape
   const chevronAmplitude = spacingMm * 0.6; // Height of V peaks/valleys
   const rowSpacing = spacingMm * 2.5; // Generous spacing between rows for Memphis look
@@ -375,7 +459,7 @@ export function createChevronFill(options: FillPatternOptions): Group {
         );
         for (const seg of leftArmSegments) {
           const path = `M ${seg.x1 * SCALE} ${seg.y1 * SCALE} L ${seg.x2 * SCALE} ${seg.y2 * SCALE}`;
-          paths.push(new Path(path, { stroke, strokeWidth, fill: '' }));
+          objects.push(new Path(path, { stroke, strokeWidth, fill: '' }));
         }
 
         // Right arm of V (from point i+1 to i+2)
@@ -386,7 +470,7 @@ export function createChevronFill(options: FillPatternOptions): Group {
         );
         for (const seg of rightArmSegments) {
           const path = `M ${seg.x1 * SCALE} ${seg.y1 * SCALE} L ${seg.x2 * SCALE} ${seg.y2 * SCALE}`;
-          paths.push(new Path(path, { stroke, strokeWidth, fill: '' }));
+          objects.push(new Path(path, { stroke, strokeWidth, fill: '' }));
         }
       }
     } else {
@@ -400,13 +484,24 @@ export function createChevronFill(options: FillPatternOptions): Group {
 
         for (const seg of clippedSegments) {
           const path = `M ${seg.x1 * SCALE} ${seg.y1 * SCALE} L ${seg.x2 * SCALE} ${seg.y2 * SCALE}`;
-          paths.push(new Path(path, { stroke, strokeWidth, fill: '' }));
+          objects.push(new Path(path, { stroke, strokeWidth, fill: '' }));
         }
       }
     }
   }
 
-  const group = new Group(paths, {
+  if (drawBorder) {
+    const borderRect = createInnerBorderRect(
+      adjustedWidth,
+      adjustedHeight,
+      borderMarginMm,
+      stroke,
+      strokeWidth
+    );
+    if (borderRect) objects.push(borderRect);
+  }
+
+  const group = new Group(objects, {
     left: (canvasWidthMm * SCALE) / 2,
     top: (canvasHeightMm * SCALE) / 2,
     originX: 'center',
@@ -433,8 +528,13 @@ export function createCheckerboardFill(options: FillPatternOptions): Group {
     spacingMm = 4,
     strokeWidth = 1,
     stroke = '#000000',
+    drawBorder = true,
     rotation = 0,
   } = options;
+
+  if (!Number.isFinite(spacingMm) || spacingMm <= 0) {
+    return createEmptyPatternGroup(canvasWidthMm, canvasHeightMm, rotation);
+  }
 
   // Calculate pattern dimensions needed to fill canvas when rotated
   const { width: adjustedWidth, height: adjustedHeight } = getPatternDimensionsForRotation(
@@ -443,7 +543,7 @@ export function createCheckerboardFill(options: FillPatternOptions): Group {
     rotation
   );
 
-  const objects: Rect[] = [];
+  const objects: FabricObject[] = [];
   const squareSize = spacingMm * 0.8; // Smaller squares
   const gridSpacing = spacingMm * 1.5; // Grid cell size (larger than square for gaps)
 
@@ -478,6 +578,17 @@ export function createCheckerboardFill(options: FillPatternOptions): Group {
     }
   }
 
+  if (drawBorder) {
+    const borderRect = createInnerBorderRect(
+      adjustedWidth,
+      adjustedHeight,
+      borderMarginMm,
+      stroke,
+      strokeWidth
+    );
+    if (borderRect) objects.push(borderRect);
+  }
+
   const group = new Group(objects, {
     left: (canvasWidthMm * SCALE) / 2,
     top: (canvasHeightMm * SCALE) / 2,
@@ -485,6 +596,7 @@ export function createCheckerboardFill(options: FillPatternOptions): Group {
     originY: 'center',
     angle: rotation,
     selectable: true,
+    excludeFromExport: false,
   });
 
   group.setCoords();
@@ -504,8 +616,13 @@ export function createGraphGridFill(options: FillPatternOptions): Group {
     spacingMm = 3,
     strokeWidth = 1,
     stroke = '#000000',
+    drawBorder = true,
     rotation = 0,
   } = options;
+
+  if (!Number.isFinite(spacingMm) || spacingMm <= 0) {
+    return createEmptyPatternGroup(canvasWidthMm, canvasHeightMm, rotation);
+  }
 
   // Calculate pattern dimensions needed to fill canvas when rotated
   const { width: adjustedWidth, height: adjustedHeight } = getPatternDimensionsForRotation(
@@ -514,7 +631,7 @@ export function createGraphGridFill(options: FillPatternOptions): Group {
     rotation
   );
 
-  const paths: Path[] = [];
+  const objects: FabricObject[] = [];
   const gridSpacing = spacingMm * 1.5; // Good spacing for Memphis look
 
   // Horizontal lines spanning the full width, clipped to border frame
@@ -525,7 +642,7 @@ export function createGraphGridFill(options: FillPatternOptions): Group {
     );
     for (const seg of clippedSegments) {
       const path = `M ${seg.x1 * SCALE} ${seg.y1 * SCALE} L ${seg.x2 * SCALE} ${seg.y2 * SCALE}`;
-      paths.push(new Path(path, { stroke, strokeWidth, fill: '' }));
+      objects.push(new Path(path, { stroke, strokeWidth, fill: '' }));
     }
   }
 
@@ -537,11 +654,22 @@ export function createGraphGridFill(options: FillPatternOptions): Group {
     );
     for (const seg of clippedSegments) {
       const path = `M ${seg.x1 * SCALE} ${seg.y1 * SCALE} L ${seg.x2 * SCALE} ${seg.y2 * SCALE}`;
-      paths.push(new Path(path, { stroke, strokeWidth, fill: '' }));
+      objects.push(new Path(path, { stroke, strokeWidth, fill: '' }));
     }
   }
 
-  const group = new Group(paths, {
+  if (drawBorder) {
+    const borderRect = createInnerBorderRect(
+      adjustedWidth,
+      adjustedHeight,
+      borderMarginMm,
+      stroke,
+      strokeWidth
+    );
+    if (borderRect) objects.push(borderRect);
+  }
+
+  const group = new Group(objects, {
     left: (canvasWidthMm * SCALE) / 2,
     top: (canvasHeightMm * SCALE) / 2,
     originX: 'center',
@@ -568,8 +696,13 @@ export function createPlusGridFill(options: FillPatternOptions): Group {
     spacingMm = 4,
     strokeWidth = 1,
     stroke = '#000000',
+    drawBorder = true,
     rotation = 0,
   } = options;
+
+  if (!Number.isFinite(spacingMm) || spacingMm <= 0) {
+    return createEmptyPatternGroup(canvasWidthMm, canvasHeightMm, rotation);
+  }
 
   // Calculate pattern dimensions needed to fill canvas when rotated
   const { width: adjustedWidth, height: adjustedHeight } = getPatternDimensionsForRotation(
@@ -578,7 +711,7 @@ export function createPlusGridFill(options: FillPatternOptions): Group {
     rotation
   );
 
-  const paths: Path[] = [];
+  const objects: FabricObject[] = [];
   const plusSize = 1.0; // mm - size of each + arm (half-length)
   const gridSpacing = spacingMm * 2; // Generous spacing for Memphis look
 
@@ -593,7 +726,7 @@ export function createPlusGridFill(options: FillPatternOptions): Group {
           adjustedWidth, adjustedHeight, borderMarginMm
         );
         for (const seg of hSegments) {
-          paths.push(new Path(
+          objects.push(new Path(
             `M ${seg.x1 * SCALE} ${seg.y1 * SCALE} L ${seg.x2 * SCALE} ${seg.y2 * SCALE}`,
             { stroke, strokeWidth, fill: '' }
           ));
@@ -605,7 +738,7 @@ export function createPlusGridFill(options: FillPatternOptions): Group {
           adjustedWidth, adjustedHeight, borderMarginMm
         );
         for (const seg of vSegments) {
-          paths.push(new Path(
+          objects.push(new Path(
             `M ${seg.x1 * SCALE} ${seg.y1 * SCALE} L ${seg.x2 * SCALE} ${seg.y2 * SCALE}`,
             { stroke, strokeWidth, fill: '' }
           ));
@@ -614,7 +747,18 @@ export function createPlusGridFill(options: FillPatternOptions): Group {
     }
   }
 
-  const group = new Group(paths, {
+  if (drawBorder) {
+    const borderRect = createInnerBorderRect(
+      adjustedWidth,
+      adjustedHeight,
+      borderMarginMm,
+      stroke,
+      strokeWidth
+    );
+    if (borderRect) objects.push(borderRect);
+  }
+
+  const group = new Group(objects, {
     left: (canvasWidthMm * SCALE) / 2,
     top: (canvasHeightMm * SCALE) / 2,
     originX: 'center',
@@ -630,8 +774,7 @@ export function createPlusGridFill(options: FillPatternOptions): Group {
 
 /**
  * Squiggle Pattern - Playful wavy lines filling the border frame
- * Creates consistent horizontal wave lines and clips them to the border region
- * For pen plotter: approximates curves as short line segments for proper clipping
+ * Combines each clipped row into a single SVG Path for performance
  * Memphis style: generous spacing between wave rows
  */
 export function createSquiggleFill(options: FillPatternOptions): Group {
@@ -642,8 +785,13 @@ export function createSquiggleFill(options: FillPatternOptions): Group {
     spacingMm = 3,
     strokeWidth = 1,
     stroke = '#000000',
+    drawBorder = true,
     rotation = 0,
   } = options;
+
+  if (!Number.isFinite(spacingMm) || spacingMm <= 0) {
+    return createEmptyPatternGroup(canvasWidthMm, canvasHeightMm, rotation);
+  }
 
   // Calculate pattern dimensions needed to fill canvas when rotated
   const { width: adjustedWidth, height: adjustedHeight } = getPatternDimensionsForRotation(
@@ -652,23 +800,26 @@ export function createSquiggleFill(options: FillPatternOptions): Group {
     rotation
   );
 
-  const paths: Path[] = [];
+  const objects: FabricObject[] = [];
   const waveAmplitude = 1.0; // mm - height of wave peaks
   const waveLength = 5; // mm - wavelength
   const rowSpacing = spacingMm * 2.5; // Generous spacing between rows for Memphis look
   const segmentStep = 0.5; // mm - step size for line approximation of curves
+  const EPS = 1e-3;
 
   // Generate horizontal wave lines across the entire canvas height
-  // Approximate curves as line segments for proper clipping
+  // Combine all clipped segments of each row into ONE SVG Path to avoid creating thousands of Fabric objects
   for (let y = 0; y <= adjustedHeight; y += rowSpacing) {
-    // Generate points along the sine wave
     const points: Array<{ x: number; y: number }> = [];
     for (let x = 0; x <= adjustedWidth; x += segmentStep) {
       const offsetY = Math.sin((x / waveLength) * 2 * Math.PI) * waveAmplitude;
       points.push({ x, y: y + offsetY });
     }
 
-    // Clip each small segment to the border frame
+    const rowCommands: string[] = [];
+    let lastX: number | null = null;
+    let lastY: number | null = null;
+
     for (let i = 0; i < points.length - 1; i++) {
       const clippedSegments = clipLineToBorderFrame(
         points[i].x, points[i].y,
@@ -677,13 +828,45 @@ export function createSquiggleFill(options: FillPatternOptions): Group {
       );
 
       for (const seg of clippedSegments) {
-        const path = `M ${seg.x1 * SCALE} ${seg.y1 * SCALE} L ${seg.x2 * SCALE} ${seg.y2 * SCALE}`;
-        paths.push(new Path(path, { stroke, strokeWidth, fill: '' }));
+        const sx1 = seg.x1 * SCALE;
+        const sy1 = seg.y1 * SCALE;
+        const sx2 = seg.x2 * SCALE;
+        const sy2 = seg.y2 * SCALE;
+
+        if (
+          lastX !== null &&
+          lastY !== null &&
+          Math.abs(sx1 - lastX) < EPS &&
+          Math.abs(sy1 - lastY) < EPS
+        ) {
+          rowCommands.push(`L ${sx2.toFixed(2)} ${sy2.toFixed(2)}`);
+        } else {
+          rowCommands.push(
+            `M ${sx1.toFixed(2)} ${sy1.toFixed(2)} L ${sx2.toFixed(2)} ${sy2.toFixed(2)}`
+          );
+        }
+        lastX = sx2;
+        lastY = sy2;
       }
+    }
+
+    if (rowCommands.length > 0) {
+      objects.push(new Path(rowCommands.join(' '), { stroke, strokeWidth, fill: '' }));
     }
   }
 
-  const group = new Group(paths, {
+  if (drawBorder) {
+    const borderRect = createInnerBorderRect(
+      adjustedWidth,
+      adjustedHeight,
+      borderMarginMm,
+      stroke,
+      strokeWidth
+    );
+    if (borderRect) objects.push(borderRect);
+  }
+
+  const group = new Group(objects, {
     left: (canvasWidthMm * SCALE) / 2,
     top: (canvasHeightMm * SCALE) / 2,
     originX: 'center',

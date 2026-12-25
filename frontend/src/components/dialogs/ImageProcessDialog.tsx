@@ -1,4 +1,4 @@
-import { useState, useRef, useCallback } from 'react';
+import { useState, useRef, useCallback, useEffect } from 'react';
 import { X, Sparkles, Loader2, Upload, ImageIcon, Wand2, Check, ChevronDown, RotateCcw, Bookmark } from 'lucide-react';
 import { processImageForPlotter } from '../../lib/gemini/geminiClient';
 import { preprocessImage } from '../../lib/imageProcessing';
@@ -45,27 +45,25 @@ export default function ImageProcessDialog({ open, onClose, imageDataUrl, onAddT
   const dialogRef = useRef<HTMLDivElement>(null);
   const { addImage } = useImageGalleryStore();
 
-  // Handle keyboard shortcuts
-  const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      onClose();
-    } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-      if (processedImage) {
-        handleAddProcessed();
-      } else if (!processing) {
-        handleProcess();
-      }
+  // Reset state and focus dialog when opened or image changes
+  useEffect(() => {
+    if (open) {
+      setProcessing(false);
+      setError(null);
+      setProcessedImage(null);
+      setIsSaving(false);
+      dialogRef.current?.focus();
     }
-  }, [processedImage, processing]);
+  }, [open, imageDataUrl]);
 
-  if (!open) return null;
-
-  const handleAddRaw = () => {
+  const handleAddRaw = useCallback(() => {
     onAddToCanvas(imageDataUrl);
     onClose();
-  };
+  }, [imageDataUrl, onAddToCanvas, onClose]);
 
-  const handleProcess = async () => {
+  const handleProcess = useCallback(async () => {
+    if (useCustomPrompt && !customPrompt.trim()) return;
+
     setProcessing(true);
     setError(null);
 
@@ -77,14 +75,14 @@ export default function ImageProcessDialog({ open, onClose, imageDataUrl, onAddT
         padding,
       });
 
-      // Step 2: Convert to line art using Gemini
-      const base64 = preprocessedDataUrl.split(',')[1];
+      // Step 2: Convert to line art using Gemini (pass full data URL so MIME type is preserved)
       const result = await processImageForPlotter(
-        base64,
+        preprocessedDataUrl,
         useCustomPrompt ? undefined : style,
         useCustomPrompt ? customPrompt : undefined
       );
-      const processedDataUrl = `data:image/png;base64,${result.image_base64}`;
+      const mimeType = result.mime_type || 'image/png';
+      const processedDataUrl = `data:${mimeType};base64,${result.image_base64}`;
       setProcessedImage(processedDataUrl);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Failed to process image';
@@ -92,14 +90,42 @@ export default function ImageProcessDialog({ open, onClose, imageDataUrl, onAddT
     } finally {
       setProcessing(false);
     }
-  };
+  }, [imageDataUrl, removeBackground, threshold, padding, useCustomPrompt, style, customPrompt]);
 
-  const handleAddProcessed = () => {
+  const handleAddProcessed = useCallback(() => {
     if (processedImage) {
       onAddToCanvas(processedImage);
       onClose();
     }
-  };
+  }, [processedImage, onAddToCanvas, onClose]);
+
+  // Handle keyboard shortcuts (Escape is handled by window listener below)
+  const handleKeyDown = useCallback(
+    (e: React.KeyboardEvent) => {
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+        if (processedImage) {
+          handleAddProcessed();
+        } else if (!processing && !(useCustomPrompt && !customPrompt.trim())) {
+          handleProcess();
+        }
+      }
+    },
+    [processedImage, processing, useCustomPrompt, customPrompt, handleAddProcessed, handleProcess]
+  );
+
+  // Also allow Escape to close even if focus moves outside the dialog
+  useEffect(() => {
+    if (!open) return;
+    const handleWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleWindowKeyDown);
+    return () => window.removeEventListener('keydown', handleWindowKeyDown);
+  }, [open, onClose]);
+
+  if (!open) return null;
 
   const handleReset = () => {
     setProcessedImage(null);
@@ -111,15 +137,10 @@ export default function ImageProcessDialog({ open, onClose, imageDataUrl, onAddT
 
     setIsSaving(true);
     try {
-      // Determine source: 'processed' if Gemini was used, 'upload' otherwise
-      const source = useCustomPrompt || style ? 'processed' : 'upload';
-
-      await addImage(processedImage, source, {
+      await addImage(processedImage, 'processed', {
+        prompt: useCustomPrompt ? customPrompt : undefined,
         style: !useCustomPrompt ? style : undefined,
-        originalFilename: undefined, // We don't have the filename here
       });
-
-      console.log('Image saved to gallery successfully');
     } catch (err) {
       console.error('Failed to save to gallery:', err);
       setError('Failed to save image to gallery');
@@ -133,6 +154,9 @@ export default function ImageProcessDialog({ open, onClose, imageDataUrl, onAddT
       <div
         ref={dialogRef}
         className="linear-dialog linear-dialog-lg"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="image-process-dialog-title"
         onClick={(e) => e.stopPropagation()}
         tabIndex={-1}
       >
@@ -143,11 +167,11 @@ export default function ImageProcessDialog({ open, onClose, imageDataUrl, onAddT
               <ImageIcon size={18} />
             </div>
             <div>
-              <h2 className="linear-dialog-title">Add Image</h2>
+              <h2 id="image-process-dialog-title" className="linear-dialog-title">Add Image</h2>
               <p className="linear-dialog-subtitle">Add to canvas or convert to line art for plotting</p>
             </div>
           </div>
-          <button className="linear-close-btn" onClick={onClose}>
+          <button className="linear-close-btn" onClick={onClose} aria-label="Close">
             <X size={18} />
           </button>
         </div>
@@ -191,7 +215,7 @@ export default function ImageProcessDialog({ open, onClose, imageDataUrl, onAddT
                     <span>Converting to line art...</span>
                   </div>
                 ) : processedImage ? (
-                  <img key={processedImage} src={processedImage} alt="Processed" />
+                  <img src={processedImage} alt="Processed" />
                 ) : (
                   <div className="linear-empty-state">
                     <div className="linear-empty-icon">
@@ -315,7 +339,11 @@ export default function ImageProcessDialog({ open, onClose, imageDataUrl, onAddT
           {error && (
             <div className="linear-error-banner">
               <span>{error}</span>
-              <button onClick={() => setError(null)} className="linear-error-dismiss">
+              <button
+                onClick={() => setError(null)}
+                className="linear-error-dismiss"
+                aria-label="Dismiss error"
+              >
                 <X size={14} />
               </button>
             </div>

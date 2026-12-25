@@ -2,7 +2,7 @@
  * Map Dialog - Import OpenStreetMap data for plotting
  */
 
-import { useState } from 'react';
+import { useState, useCallback, useEffect } from 'react';
 import { X, MapPin, Loader2, Search } from 'lucide-react';
 import { MapPreview } from './MapPreview';
 import {
@@ -44,33 +44,18 @@ export function MapDialog({ onClose, onSvgGenerated, maxWidthMm, maxHeightMm }: 
   const [previewSvg, setPreviewSvg] = useState<string | null>(null);
   const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
 
-  // Search for locations
-  const handleSearch = async () => {
-    if (!searchQuery.trim()) return;
-
-    setIsSearching(true);
-    setError(null);
-
-    try {
-      const results = await searchLocation(searchQuery);
-      setSearchResults(results);
-      setShowResults(true);
-
-      if (results.length > 0) {
-        // Auto-select first result
-        const first = results[0];
-        handleSelectLocation(first);
+  useEffect(() => {
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
       }
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Failed to search location';
-      setError(message);
-    } finally {
-      setIsSearching(false);
-    }
-  };
+    };
+    window.addEventListener('keydown', handleEscape);
+    return () => window.removeEventListener('keydown', handleEscape);
+  }, [onClose]);
 
   // Handle location selection
-  const handleSelectLocation = (result: NominatimResult) => {
+  const handleSelectLocation = useCallback((result: NominatimResult) => {
     const lat = parseFloat(result.lat);
     const lon = parseFloat(result.lon);
 
@@ -83,12 +68,39 @@ export function MapDialog({ onClose, onSvgGenerated, maxWidthMm, maxHeightMm }: 
     setMapCenter([lat, lon]);
     setMapZoom(15);
     setShowResults(false);
+  }, []);
+
+  // Search for locations
+  const handleSearch = async () => {
+    if (!searchQuery.trim()) return;
+
+    setIsSearching(true);
+    setError(null);
+
+    try {
+      const results = await searchLocation(searchQuery);
+      setSearchResults(results);
+
+      if (results.length === 0) {
+        setShowResults(false);
+        setError('No locations found. Try a different search query.');
+      } else if (results.length === 1) {
+        handleSelectLocation(results[0]);
+      } else {
+        setShowResults(true);
+      }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Failed to search location';
+      setError(message);
+    } finally {
+      setIsSearching(false);
+    }
   };
 
-  // Handle map bounds change
-  const handleBoundsChange = (bounds: BoundingBox) => {
+  // Handle map bounds change (memoized to prevent re-render loops)
+  const handleBoundsChange = useCallback((bounds: BoundingBox) => {
     setCurrentBounds(bounds);
-  };
+  }, []);
 
   // Generate map SVG
   const handleGenerate = async () => {
@@ -138,15 +150,18 @@ export function MapDialog({ onClose, onSvgGenerated, maxWidthMm, maxHeightMm }: 
     <div className="dialog-overlay" onClick={onClose}>
       <div
         className="dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="map-dialog-title"
         style={{ maxWidth: 700, maxHeight: '90vh', overflow: 'auto' }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="dialog-header flex justify-between items-center">
-          <h2 className="dialog-title">
+          <h2 id="map-dialog-title" className="dialog-title">
             <MapPin size={20} style={{ marginRight: 8, display: 'inline' }} />
             Import Map
           </h2>
-          <button className="btn btn-icon" onClick={onClose}>
+          <button className="btn btn-icon" onClick={onClose} aria-label="Close">
             <X size={20} />
           </button>
         </div>
@@ -169,6 +184,7 @@ export function MapDialog({ onClose, onSvgGenerated, maxWidthMm, maxHeightMm }: 
                 className="btn btn-secondary"
                 onClick={handleSearch}
                 disabled={isSearching || !searchQuery.trim()}
+                aria-label="Search location"
               >
                 {isSearching ? (
                   <Loader2 size={16} className="animate-spin" />
@@ -185,7 +201,7 @@ export function MapDialog({ onClose, onSvgGenerated, maxWidthMm, maxHeightMm }: 
                   marginTop: 8,
                   border: '1px solid var(--color-border)',
                   borderRadius: 'var(--radius-md)',
-                  background: 'var(--color-background)',
+                  background: 'var(--color-bg-primary)',
                   maxHeight: '200px',
                   overflow: 'auto',
                 }}
@@ -193,19 +209,21 @@ export function MapDialog({ onClose, onSvgGenerated, maxWidthMm, maxHeightMm }: 
                 {searchResults.map((result) => (
                   <button
                     key={result.place_id}
+                    type="button"
                     onClick={() => handleSelectLocation(result)}
                     style={{
                       width: '100%',
                       padding: '12px',
                       textAlign: 'left',
                       background: 'none',
+                      color: 'var(--color-text-primary)',
                       border: 'none',
                       borderBottom: '1px solid var(--color-border)',
                       cursor: 'pointer',
                       fontSize: 'var(--font-size-sm)',
                     }}
                     onMouseEnter={(e) => {
-                      e.currentTarget.style.background = 'var(--color-background-hover)';
+                      e.currentTarget.style.background = 'var(--color-bg-hover)';
                     }}
                     onMouseLeave={(e) => {
                       e.currentTarget.style.background = 'none';
@@ -259,31 +277,47 @@ export function MapDialog({ onClose, onSvgGenerated, maxWidthMm, maxHeightMm }: 
                 gap: 12,
               }}
             >
-              {MAP_STYLE_PRESETS.map((style) => (
-                <button
-                  key={style.id}
-                  className={`btn ${selectedStyle.id === style.id ? 'btn-primary' : 'btn-secondary'}`}
-                  onClick={() => setSelectedStyle(style)}
-                  style={{
-                    padding: '12px',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignItems: 'flex-start',
-                    gap: 4,
-                  }}
-                >
-                  <span style={{ fontSize: '24px' }}>{style.icon}</span>
-                  <span style={{ fontWeight: 500 }}>{style.name}</span>
-                  <span
+              {MAP_STYLE_PRESETS.map((style) => {
+                const isSelected = selectedStyle.id === style.id;
+                return (
+                  <button
+                    key={style.id}
+                    type="button"
+                    className={`btn ${isSelected ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => setSelectedStyle(style)}
                     style={{
-                      fontSize: 'var(--font-size-xs)',
-                      color: 'var(--color-text-secondary)',
+                      padding: '12px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'flex-start',
+                      gap: 4,
+                      textAlign: 'left',
+                      whiteSpace: 'normal',
+                      color: isSelected ? '#ffffff' : 'var(--color-text-primary)',
                     }}
                   >
-                    {style.description}
-                  </span>
-                </button>
-              ))}
+                    <span style={{ fontSize: '24px' }}>{style.icon}</span>
+                    <span
+                      style={{
+                        fontWeight: 500,
+                        color: isSelected ? '#ffffff' : 'var(--color-text-primary)',
+                      }}
+                    >
+                      {style.name}
+                    </span>
+                    <span
+                      style={{
+                        fontSize: 'var(--font-size-xs)',
+                        color: isSelected
+                          ? 'rgba(255, 255, 255, 0.85)'
+                          : 'var(--color-text-secondary)',
+                      }}
+                    >
+                      {style.description}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 

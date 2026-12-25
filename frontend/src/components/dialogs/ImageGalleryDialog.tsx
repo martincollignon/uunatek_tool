@@ -21,6 +21,23 @@ const SOURCE_ICONS: Record<string, React.ReactNode> = {
   processed: <ImageIcon size={12} />,
 };
 
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Failed to read image data'));
+      }
+    };
+    reader.onerror = () => {
+      reject(reader.error ?? new Error('Failed to read image blob'));
+    };
+    reader.readAsDataURL(blob);
+  });
+}
+
 export function ImageGalleryDialog({ open, onClose, onImageSelected }: Props) {
   const { images, initialize, removeImage, getImageBlob } = useImageGalleryStore();
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
@@ -41,18 +58,6 @@ export function ImageGalleryDialog({ open, onClose, onImageSelected }: Props) {
     }
   }, [open]);
 
-  // Handle keyboard shortcuts
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
-      } else if (e.key === 'Enter' && selectedImageId) {
-        handleAddToCanvas();
-      }
-    },
-    [selectedImageId, onClose]
-  );
-
   const handleImageClick = (image: GalleryImage) => {
     setSelectedImageId(image.id);
   };
@@ -69,8 +74,8 @@ export function ImageGalleryDialog({ open, onClose, onImageSelected }: Props) {
     }
   };
 
-  const handleAddToCanvas = async () => {
-    if (!selectedImageId) return;
+  const handleAddToCanvas = useCallback(async () => {
+    if (!selectedImageId || isAddingToCanvas) return;
 
     setIsAddingToCanvas(true);
 
@@ -82,20 +87,38 @@ export function ImageGalleryDialog({ open, onClose, onImageSelected }: Props) {
         return;
       }
 
-      // Convert blob to data URL
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        const dataUrl = reader.result as string;
-        onImageSelected(dataUrl);
-        onClose();
-      };
-      reader.readAsDataURL(blob);
+      // Convert blob to data URL (awaited so finally runs after read completes)
+      const dataUrl = await blobToDataUrl(blob);
+      onImageSelected(dataUrl);
+      onClose();
     } catch (error) {
       console.error('Failed to add image to canvas:', error);
     } finally {
       setIsAddingToCanvas(false);
     }
-  };
+  }, [selectedImageId, isAddingToCanvas, getImageBlob, onImageSelected, onClose]);
+
+  // Handle keyboard shortcuts (Escape is handled by window listener below)
+  const handleKeyDown = useCallback(
+    (e: React.KeyboardEvent) => {
+      if (e.key === 'Enter' && selectedImageId && !isAddingToCanvas) {
+        handleAddToCanvas();
+      }
+    },
+    [selectedImageId, isAddingToCanvas, handleAddToCanvas]
+  );
+
+  // Ensure Escape closes even if focus is outside the dialog element
+  useEffect(() => {
+    if (!open) return;
+    const handleWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleWindowKeyDown);
+    return () => window.removeEventListener('keydown', handleWindowKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -104,9 +127,12 @@ export function ImageGalleryDialog({ open, onClose, onImageSelected }: Props) {
       <div
         ref={dialogRef}
         className="linear-dialog linear-dialog-lg"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="image-gallery-dialog-title"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
-        tabIndex={0}
+        tabIndex={-1}
       >
         {/* Header */}
         <div className="linear-dialog-header">
@@ -115,13 +141,13 @@ export function ImageGalleryDialog({ open, onClose, onImageSelected }: Props) {
               <ImageIcon size={18} />
             </div>
             <div>
-              <h2 className="linear-dialog-title">Image Gallery</h2>
+              <h2 id="image-gallery-dialog-title" className="linear-dialog-title">Image Gallery</h2>
               <p className="linear-dialog-subtitle">
                 Select an image to add to your canvas
               </p>
             </div>
           </div>
-          <button className="linear-close-btn" onClick={onClose}>
+          <button className="linear-close-btn" onClick={onClose} aria-label="Close">
             <X size={18} />
           </button>
         </div>
@@ -140,30 +166,55 @@ export function ImageGalleryDialog({ open, onClose, onImageSelected }: Props) {
             </div>
           ) : (
             <div className="gallery-grid">
-              {images.map((image) => (
-                <div
-                  key={image.id}
-                  className={`gallery-card ${selectedImageId === image.id ? 'gallery-card-selected' : ''}`}
-                  onClick={() => handleImageClick(image)}
-                >
-                  <img
-                    src={image.thumbnailDataUrl}
-                    alt="Gallery item"
-                    className="gallery-thumbnail"
-                  />
-                  <div className="gallery-badge">
-                    {SOURCE_ICONS[image.source]}
-                    <span>{SOURCE_LABELS[image.source]}</span>
-                  </div>
-                  <button
-                    className="gallery-delete-btn"
-                    onClick={(e) => handleDeleteImage(e, image.id)}
-                    aria-label="Delete image"
+              {images.map((image) => {
+                const isSelected = selectedImageId === image.id;
+                const label = `${SOURCE_LABELS[image.source] || 'Saved'} image`;
+                return (
+                  <div
+                    key={image.id}
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={isSelected}
+                    aria-label={label}
+                    className={`gallery-card ${isSelected ? 'gallery-card-selected' : ''}`}
+                    onClick={() => handleImageClick(image)}
+                    onKeyDown={(e) => {
+                      if (e.key === ' ') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleImageClick(image);
+                      } else if (e.key === 'Enter' && !isSelected) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleImageClick(image);
+                      }
+                    }}
                   >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
-              ))}
+                    <img
+                      src={image.thumbnailDataUrl}
+                      alt={label}
+                      className="gallery-thumbnail"
+                    />
+                    <div className="gallery-badge">
+                      {SOURCE_ICONS[image.source]}
+                      <span>{SOURCE_LABELS[image.source]}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="gallery-delete-btn"
+                      onClick={(e) => handleDeleteImage(e, image.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.stopPropagation();
+                        }
+                      }}
+                      aria-label="Delete image"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

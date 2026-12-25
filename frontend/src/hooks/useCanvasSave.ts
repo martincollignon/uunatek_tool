@@ -6,6 +6,7 @@
 import { useEffect, useCallback } from 'react';
 import { Canvas } from 'fabric';
 import { useCanvasStore } from '../stores/canvasStore';
+import { serializeCanvasState } from '../stores/historyStore';
 import type { CanvasSide } from '../types';
 
 export function useCanvasSave(
@@ -18,68 +19,22 @@ export function useCanvasSave(
   const handleSave = useCallback(async () => {
     if (!canvas || !projectId) return;
 
-    // Debug: Log all canvas objects before serialization
-    const objects = canvas.getObjects();
-    console.log('Canvas objects before toJSON:', objects.length, objects.map((o: any) => ({
-      type: o.type,
-      name: o.name,
-      selectable: o.selectable,
-      evented: o.evented,
-      excludeFromExport: o.excludeFromExport
-    })));
-
-    // Include ALL properties in serialization (including custom pattern properties)
-    const json = (canvas as any).toJSON([
-      'name',
-      'selectable',
-      'evented',
-      'excludeFromExport',
-      'fillPatternType',
-      'fillPatternSpacing',
-      'fillPatternBorderMargin',
-      'fillPatternStroke',
-      'fillPatternStrokeWidth'
-    ]);
-
-    console.log('Canvas JSON objects after toJSON:', json.objects?.length);
-    console.log('Canvas JSON full:', JSON.stringify(json, null, 2));
-
-    await saveCanvas(projectId, json as Record<string, unknown>, currentSide);
+    const json = serializeCanvasState(canvas);
+    await saveCanvas(projectId, json, currentSide);
   }, [canvas, projectId, currentSide, saveCanvas]);
 
   // Auto-save when canvas becomes dirty
   useEffect(() => {
     if (!isDirty || !canvas || !projectId) return;
 
-    // Debounce auto-save by 2000ms to give user time to finish their edits
+    // Debounce auto-save by 2000ms to give user time to finish edits
     const timeoutId = setTimeout(async () => {
-      // Debug: Log all canvas objects before serialization (auto-save)
-      const objects = canvas.getObjects();
-      console.log('[AUTO-SAVE] Canvas objects before toJSON:', objects.length, objects.map((o: any) => ({
-        type: o.type,
-        name: o.name,
-        selectable: o.selectable,
-        evented: o.evented,
-        excludeFromExport: o.excludeFromExport
-      })));
-
-      // Include ALL properties in serialization (including custom pattern properties)
-      const json = (canvas as any).toJSON([
-        'name',
-        'selectable',
-        'evented',
-        'excludeFromExport',
-        'fillPatternType',
-        'fillPatternSpacing',
-        'fillPatternBorderMargin',
-        'fillPatternStroke',
-        'fillPatternStrokeWidth'
-      ]);
-
-      console.log('[AUTO-SAVE] Canvas JSON objects after toJSON:', json.objects?.length);
-      console.log('[AUTO-SAVE] Full JSON structure:', JSON.stringify(json, null, 2));
-
-      await saveCanvas(projectId, json as Record<string, unknown>, currentSide);
+      try {
+        const json = serializeCanvasState(canvas);
+        await saveCanvas(projectId, json, currentSide);
+      } catch (error) {
+        console.error('Auto-save failed:', error);
+      }
     }, 2000);
 
     return () => clearTimeout(timeoutId);
